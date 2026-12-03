@@ -34,7 +34,9 @@ func p2pTestBot(t *testing.T) *TipBot {
 	if err := db.AutoMigrate(&lnbits.User{}); err != nil {
 		t.Fatal(err)
 	}
+	// AnonIDs set like a real wallet's, or UpdateUserRecord writes a trace file
 	u := &lnbits.User{Name: "111", ID: "lnb-1", Initialized: true,
+		AnonID: "1", AnonIDSha256: "0xalice", UUID: "1xalice",
 		Telegram: &tb.User{ID: 111, FirstName: "Alice", Username: "alice"},
 		Wallet:   &lnbits.Wallet{ID: "w1", Adminkey: "adm"}}
 	if err := db.Create(u).Error; err != nil {
