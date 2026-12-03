@@ -60,7 +60,7 @@ func GetUserByAccountID(accountID string, bot TipBot) (*lnbits.User, error) {
 	if tx.Error != nil {
 		return nil, tx.Error
 	}
-	if !hasWallet(user) {
+	if !HasWallet(user) {
 		return nil, fmt.Errorf("account %s has no wallet", id)
 	}
 	return user, nil

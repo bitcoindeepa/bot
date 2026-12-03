@@ -33,7 +33,8 @@ type fakeLNbits struct {
 		msat   int64
 	}
 	newUsers    int
-	failWallets int // fail this many wallet reads
+	failWallets int    // fail this many wallet reads
+	renamedTo   string // the last name a wallet was given
 }
 
 func (f *fakeLNbits) addWallet(adminKey, inKey string, sats int64) {
@@ -66,6 +67,11 @@ func (f *fakeLNbits) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.keyOf["adm-app"], f.keyOf["in-app"] = "adm-app", "adm-app"
 		json.NewEncoder(w).Encode([]lnbits.Wallet{{ID: "w-app", Adminkey: "adm-app", Inkey: "in-app"}})
 	case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/wallet":
+		var body struct {
+			Name string `json:"name"`
+		}
+		json.NewDecoder(r.Body).Decode(&body)
+		f.renamedTo = body.Name
 		w.Write([]byte(`{}`))
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/wallet":
 		json.NewEncoder(w).Encode(map[string]int64{"balance": f.balances[wallet]})
@@ -289,6 +295,10 @@ func TestAppWalletResumesCreate(t *testing.T) {
 	u, created, err := bot.CreateAppWallet(account)
 	if err != nil || !created || u.Wallet.ID != "w-app" || u.ID != "lnb-app" || fake.newUsers != 1 {
 		t.Fatalf("resume: created=%v err=%v lnbits users=%d", created, err, fake.newUsers)
+	}
+	// The first try stopped before LNbits' rename, so the resume names it
+	if want := "app " + account; fake.renamedTo != want || u.Wallet.Name != want {
+		t.Fatalf("wallet named %q (stored %q), want %q", fake.renamedTo, u.Wallet.Name, want)
 	}
 }
 

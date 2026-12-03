@@ -49,7 +49,7 @@ func (bot *TipBot) CreateAppWallet(accountID string) (u *lnbits.User, created bo
 	user := &lnbits.User{}
 	err = bot.DB.Users.Where("account_id = ?", id).First(user).Error
 	switch {
-	case err == nil && (HasTelegram(user) || hasWallet(user)):
+	case err == nil && (HasTelegram(user) || HasWallet(user)):
 		return user, false, nil // a repeat
 	case err == nil:
 		// An earlier create stopped after LNbits made the user: finish it.
@@ -65,7 +65,7 @@ func (bot *TipBot) CreateAppWallet(accountID string) (u *lnbits.User, created bo
 			// LNbits made the user but a later step (its wallet) failed. Keep it.
 			log.Warnf("[CreateAppWallet] LNbits user %s for %s is not ready: %v", lnUser.ID, id, err)
 		}
-		// Saved without a wallet: lookups skip it (hasWallet) until it is done.
+		// Saved without a wallet: lookups skip it (HasWallet) until it is done.
 		user = &lnbits.User{Name: id, AccountID: id, ID: lnUser.ID, Wallet: &lnbits.Wallet{}, CreatedAt: time.Now()}
 		if err := bot.DB.Users.Create(user).Error; err != nil {
 			log.Errorf("[CreateAppWallet] Could not save LNbits user %s for %s: %v", user.ID, id, err)
@@ -82,6 +82,15 @@ func (bot *TipBot) CreateAppWallet(accountID string) (u *lnbits.User, created bo
 		return nil, false, unavailable
 	}
 	user.Wallet = &wallets[0]
+	// A first try that stopped before LNbits' rename leaves its default name.
+	// Only cosmetic, so a failure is logged and the wallet is still finished.
+	if name := fmt.Sprintf("app %s", id); user.Wallet.Name != name {
+		if err := bot.Client.RenameWallet(*user.Wallet, name); err != nil {
+			log.Warnf("[CreateAppWallet] Could not name the wallet of %s (LNbits user %s): %v", id, user.ID, err)
+		} else {
+			user.Wallet.Name = name
+		}
+	}
 	user.AnonID = fmt.Sprint(str.Int32Hash(user.ID))
 	user.AnonIDSha256 = str.AnonIdSha256(user)
 	user.UUID = str.UUIDSha256(user)
@@ -94,7 +103,7 @@ func (bot *TipBot) CreateAppWallet(accountID string) (u *lnbits.User, created bo
 	return user, true, nil
 }
 
-// hasWallet reports whether u has a usable LNbits wallet.
-func hasWallet(u *lnbits.User) bool {
+// HasWallet reports whether u has a usable LNbits wallet.
+func HasWallet(u *lnbits.User) bool {
 	return u.Wallet != nil && u.Wallet.ID != "" && u.Wallet.Adminkey != ""
 }

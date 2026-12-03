@@ -219,7 +219,8 @@ func (s Service) GetTransactionAnalytics(w http.ResponseWriter, r *http.Request)
 				break
 			}
 
-			if user.Wallet == nil {
+			// A wallet still being created (CreateAppWallet) has no keys yet
+			if !telegram.HasWallet(user) {
 				continue
 			}
 
