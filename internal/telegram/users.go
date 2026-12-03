@@ -27,6 +27,9 @@ func ResetUserState(user *lnbits.User, bot *TipBot) {
 }
 
 func GetUserStr(user *tb.User) string {
+	if user == nil { // a wallet made in the app has no Telegram user
+		return "unknown"
+	}
 	userStr := fmt.Sprintf("@%s", user.Username)
 	// if user does not have a username
 	if len(userStr) < 2 && user.FirstName != "" {
@@ -38,6 +41,9 @@ func GetUserStr(user *tb.User) string {
 }
 
 func GetUserStrMd(user *tb.User) string {
+	if user == nil {
+		return "unknown"
+	}
 	userStr := fmt.Sprintf("@%s", user.Username)
 	// if user does not have a username
 	if len(userStr) < 2 && user.FirstName != "" {

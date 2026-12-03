@@ -50,6 +50,13 @@ const accountId = uuidv5(String(telegramId), "484eb627-3584-4d97-af4a-5f90609c1f
 
 Send it in lower case, in the `8-4-4-4-12` form. The namespace never changes.
 
+**Wallets without Telegram.** A member who signs in without Telegram can get a wallet from `POST /api/v1/wallet` (§6.1.1). Its account ID is the one DCA BE chose (any UUID no Telegram wallet uses), and it has no Telegram ID:
+
+- Name it by `account_id` everywhere (`X-BDB-User`, `to_account_id`, `account_id` in §4.4, §4.5 and §4.7). Answers show `telegram_id: 0` and `username: ""`.
+- Balance, history, receiving, P2P sends (both ways), invoices and collect work as for any wallet.
+- The bot can't message the member: no receipts, and anything that needs a confirm in the bot chat (sends over the daily confirm threshold, Pay on a collect request in the chat) has to be done in the app.
+- Linking Telegram to such a wallet later isn't supported yet.
+
 ### 1.2 The two keys
 
 | Key | Signs | Bot config | If it leaks |
@@ -107,6 +114,7 @@ api:
     init_data_max_age: 3600     # max age of the Telegram login sent to /api/v1/init
     max_amount: 100000          # sats per transfer
     daily_limit: 500000         # sats per user per UTC day
+    app_wallets: false          # POST /api/v1/wallet (§6.1.1); keep off in production for now
 dca:
   wallet_username: "<DCA wallet telegram username>"   # deposits to this user trigger the callback
   api_url: "<DCA BE base URL>"
@@ -289,8 +297,8 @@ Default limits: `min_amount` 1, `max_amount` 1,000,000, `admin_approval_threshol
 → `{ "success": true, "telegram_id": 123456789, "account_id": "…", "count": 2, "transactions": [ … ] }`, newest first. **Every entry has the same fields**, with `""` or `0` when a value is unknown:
 
 ```json
-{ "id": 812, "time": "2026-11-20T03:30:00Z", "direction": "incoming", "from_id": 222, "to_id": 123456789, "from_user": "@bob", "to_user": "@alice", "type": "p2p_send", "amount": 1000, "amount_lkr": "…", "memo": "lunch", "success": true, "fee": 0, "status": "success", "payment_hash": "9c1f…" }
-{ "id": 0, "time": "2026-11-20T03:41:12Z", "direction": "incoming", "from_id": 0, "to_id": 123456789, "from_user": "", "to_user": "", "type": "lightning", "amount": 10, "amount_lkr": "…", "memo": "thanks!", "success": true, "fee": 0, "status": "success", "payment_hash": "a3f1…" }
+{ "id": 812, "time": "2026-11-20T03:30:00Z", "direction": "incoming", "from_id": 222, "to_id": 123456789, "from_account": "…", "to_account": "59606dd9-…", "from_user": "@bob", "to_user": "@alice", "type": "p2p_send", "amount": 1000, "amount_lkr": "…", "memo": "lunch", "success": true, "fee": 0, "status": "success", "payment_hash": "9c1f…" }
+{ "id": 0, "time": "2026-11-20T03:41:12Z", "direction": "incoming", "from_id": 0, "to_id": 123456789, "from_account": "", "to_account": "59606dd9-…", "from_user": "", "to_user": "", "type": "lightning", "amount": 10, "amount_lkr": "…", "memo": "thanks!", "success": true, "fee": 0, "status": "success", "payment_hash": "a3f1…" }
 ```
 
 | Field | Internal transfer | Lightning payment (`type: "lightning"`) |
@@ -300,7 +308,7 @@ Default limits: `min_amount` 1, `max_amount` 1,000,000, `admin_approval_threshol
 | `fee` | `0` | LNbits fee, in sats |
 | `payment_hash` | The internal invoice's hash, or `""` | The LNbits payment hash |
 | `memo` | The transfer's memo | LNbits' memo; if empty, the payer's comment on a Lightning-address payment |
-| `from_user` / `to_user`, `from_id` / `to_id` | Both sides | The user's side; the other side is `""` / `0` |
+| `from_user` / `to_user`, `from_id` / `to_id`, `from_account` / `to_account` | Both sides (`from_id` / `to_id` is `0` for a wallet without Telegram; `from_account` / `to_account` is `""` for transfers made before account IDs) | The user's side; the other side is `""` / `0` |
 
 - **Internal transfers** (tips, sends, P2P, API sends, collect, …) come from the bot's table. **Lightning payments** (`/pay`, `/invoice`, Lightning-address receipts) come from the user's LNbits wallet. Internal transfers that also show in LNbits are listed once.
 - If LNbits can't be reached, only internal transfers are returned.
@@ -498,6 +506,18 @@ The **login** call, and the only one that carries the Telegram credential (§5.1
   - **Mini App:** call `Telegram.WebApp.requestWriteAccess()` **before** `init`.
   - **Web app:** ask for message permission at Log In with Telegram.
 - **Limits:** at most 30 new wallets per minute across all users. Banned users and bot accounts get `403`.
+
+### 6.1.1 `POST /api/v1/wallet` — a wallet without Telegram
+
+Off unless the bot has `api.p2p.app_wallets: true` (the route doesn't exist otherwise). Keep it off in production until the bot checks the CeyPass sign-in itself: until then anyone holding the P2P key can create wallets.
+
+Signed like §5.2, with `X-BDB-User: <account ID>` and an empty body. No Telegram credential. Safe to repeat.
+
+→ `201` for a new wallet, `200` if the account already has one (also when it is a Telegram wallet with that account ID). Same body as §6.1, with `telegram_id: 0`, `username: ""` and `created`.
+
+- `X-BDB-User` that isn't a lower-case account ID → `400 invalid_account_id`.
+- At most 30 new wallets per minute (shared with §6.1); repeats per account share the read rate limit.
+- LNbits failing → `503 wallet_unavailable`; retry.
 
 ### 6.2 `GET /api/v1/p2p/me`
 

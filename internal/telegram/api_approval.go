@@ -126,7 +126,7 @@ func (bot *TipBot) approveAPITransactionHandler(ctx intercept.Context) (intercep
 	}
 
 	// Get recipient user
-	toUser, err := GetUserByTelegramUsername(approvalData.ToUsername, *bot)
+	toUser, err := ResolveRecipient(approvalData.ToUsername, *bot)
 	if err != nil {
 		log.Errorf("[approveAPITransactionHandler] Could not find recipient user %s: %v", approvalData.ToUsername, err)
 		bot.tryEditMessage(ctx.Callback().Message, "❌ Approval failed: recipient not found", &tb.ReplyMarkup{})
@@ -155,7 +155,7 @@ func (bot *TipBot) approveAPITransactionHandler(ctx intercept.Context) (intercep
 
 	// Create transaction memo
 	fromUserStr := GetUserStr(from.Telegram)
-	toUserStr := GetUserStr(toUser.Telegram)
+	toUserStr := UserLabel(toUser)
 	transactionMemo := fmt.Sprintf("💸 API Send from %s to %s (Approved).", fromUserStr, toUserStr)
 	if approvalData.Memo != "" {
 		transactionMemo += fmt.Sprintf(" Memo: %s", approvalData.Memo)
@@ -207,7 +207,7 @@ func (bot *TipBot) approveAPITransactionHandler(ctx intercept.Context) (intercep
 		}
 		bot.trySendMessage(ctx.Callback().Sender, successMsg)
 	} else {
-		toUserStrMd := GetUserStrMd(toUser.Telegram)
+		toUserStrMd := UserLabelMd(toUser)
 		bot.tryEditMessage(ctx.Callback().Message, fmt.Sprintf("✅ API payment approved and sent!\n\n💸 %s → %s", thirdparty.FormatSatsWithLKR(approvalData.Amount), toUserStrMd), &tb.ReplyMarkup{})
 	}
 

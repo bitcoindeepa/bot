@@ -223,11 +223,11 @@ func (s Service) GetTransactionAnalytics(w http.ResponseWriter, r *http.Request)
 				continue
 			}
 
-			uniqueUserMap[user.Telegram.ID] = true
+			uniqueUserMap[telegram.TelegramIDOf(user)] = true
 
 			payments, err := fetchPaymentsWithRateLimit(r.Context(), s, user, limit+offset)
 			if err != nil {
-				log.Errorf("[Analytics] Error fetching payments for user %d: %s", user.Telegram.ID, err.Error())
+				log.Errorf("[Analytics] Error fetching payments for user %d: %s", telegram.TelegramIDOf(user), err.Error())
 				continue
 			}
 
@@ -258,8 +258,8 @@ func (s Service) GetTransactionAnalytics(w http.ResponseWriter, r *http.Request)
 				}
 
 				externalPayment := ExternalPaymentData{
-					UserID:      user.Telegram.ID,
-					Username:    user.Telegram.Username,
+					UserID:      telegram.TelegramIDOf(user),
+					Username:    telegram.TelegramUsernameOf(user),
 					CheckingID:  payment.CheckingID,
 					Pending:     payment.Pending,
 					Amount:      payment.Amount,
@@ -429,8 +429,8 @@ func (s Service) GetUserTransactionHistory(w http.ResponseWriter, r *http.Reques
 				}
 
 				externalPayment := ExternalPaymentData{
-					UserID:      user.Telegram.ID,
-					Username:    user.Telegram.Username,
+					UserID:      telegram.TelegramIDOf(user),
+					Username:    telegram.TelegramUsernameOf(user),
 					CheckingID:  payment.CheckingID,
 					Pending:     payment.Pending,
 					Amount:      payment.Amount,
@@ -524,7 +524,7 @@ func fetchPaymentsWithRateLimit(ctx context.Context, s Service, user *lnbits.Use
 		}
 
 		log.Warnf("[Analytics] LNbits rate limit hit for user %d, retrying in %s (attempt %d/%d)",
-			user.Telegram.ID, backoff, attempt+1, maxRetries)
+			telegram.TelegramIDOf(user), backoff, attempt+1, maxRetries)
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -532,7 +532,7 @@ func fetchPaymentsWithRateLimit(ctx context.Context, s Service, user *lnbits.Use
 		}
 		backoff *= 2
 	}
-	return nil, fmt.Errorf("exceeded max retries for user %d", user.Telegram.ID)
+	return nil, fmt.Errorf("exceeded max retries for user %d", telegram.TelegramIDOf(user))
 }
 
 // parseDate parses a date string and validates it falls within reasonable bounds.

@@ -644,6 +644,10 @@ type APIP2PConfiguration struct {
 	// OIDCClientID is the ID token audience: the bot ID the web app logs in
 	// with. Empty means this bot's ID (the number before ":" in its token).
 	OIDCClientID string `yaml:"oidc_client_id"`
+	// AppWallets turns on POST /api/v1/wallet, which creates a wallet for an
+	// account without Telegram. Keep it off in production until the bot checks
+	// the member's CeyPass sign-in itself.
+	AppWallets bool `yaml:"app_wallets"`
 }
 
 // DecodeKeyBase64 decodes standard or URL-safe base64, padded or not.

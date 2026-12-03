@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/LightningTipBot/LightningTipBot/internal/lnbits"
+	"github.com/LightningTipBot/LightningTipBot/internal/str"
 	uuid "github.com/satori/go.uuid"
 	log "github.com/sirupsen/logrus"
 	"gorm.io/gorm"
@@ -42,7 +43,7 @@ func ParseAccountID(s string) (string, bool) {
 
 // setAccountID gives user its account ID if it has none yet.
 func setAccountID(user *lnbits.User) {
-	if user.AccountID == "" && user.Telegram != nil && user.Telegram.ID > 0 {
+	if user.AccountID == "" && HasTelegram(user) {
 		user.AccountID = TelegramAccountID(user.Telegram.ID)
 	}
 }
@@ -125,4 +126,100 @@ func migrateAccountIDs(db *gorm.DB) error {
 		return db.Exec("CREATE INDEX IF NOT EXISTS " + accountIDIndex + "_plain ON users(account_id)").Error
 	}
 	return nil
+}
+
+// HasTelegram reports whether u's wallet belongs to a Telegram user. A wallet
+// made in the app (CreateAppWallet) has none.
+func HasTelegram(u *lnbits.User) bool {
+	return u != nil && u.Telegram != nil && u.Telegram.ID > 0
+}
+
+// TelegramIDOf is u's Telegram ID, or 0 for a wallet without Telegram.
+func TelegramIDOf(u *lnbits.User) int64 {
+	if !HasTelegram(u) {
+		return 0
+	}
+	return u.Telegram.ID
+}
+
+// TelegramUsernameOf is u's Telegram username, or "".
+func TelegramUsernameOf(u *lnbits.User) string {
+	if !HasTelegram(u) {
+		return ""
+	}
+	return u.Telegram.Username
+}
+
+// AccountIDOf is u's account ID, worked out from its Telegram ID if the
+// record doesn't have it yet.
+func AccountIDOf(u *lnbits.User) string {
+	if u == nil {
+		return ""
+	}
+	if u.AccountID != "" {
+		return u.AccountID
+	}
+	if HasTelegram(u) {
+		return TelegramAccountID(u.Telegram.ID)
+	}
+	return ""
+}
+
+// UserKey is the key for per-user state (limits, idempotency, rate limits,
+// reservations): the decimal Telegram ID for a Telegram wallet, so keys made
+// before account IDs still match, and the account ID otherwise. The two forms
+// can't collide.
+func UserKey(u *lnbits.User) string {
+	if HasTelegram(u) {
+		return strconv.FormatInt(u.Telegram.ID, 10)
+	}
+	return AccountIDOf(u)
+}
+
+// refKey is UserKey for a user named by Telegram ID or, without one, by
+// account ID.
+func refKey(telegramID int64, accountID string) string {
+	if telegramID > 0 {
+		return strconv.FormatInt(telegramID, 10)
+	}
+	return accountID
+}
+
+// UserLabel names u in logs and transfer memos: "@username" (or the Telegram
+// name or ID) for a Telegram wallet, "app:<first part of the account ID>"
+// otherwise.
+func UserLabel(u *lnbits.User) string {
+	if HasTelegram(u) {
+		return GetUserStr(u.Telegram)
+	}
+	id := AccountIDOf(u)
+	if len(id) > 8 {
+		id = id[:8]
+	}
+	return "app:" + id
+}
+
+// UserLabelMd is UserLabel for a Markdown message.
+func UserLabelMd(u *lnbits.User) string {
+	if HasTelegram(u) {
+		return GetUserStrMd(u.Telegram)
+	}
+	return str.MarkdownEscape(UserLabel(u))
+}
+
+// ResolveRecipient finds a bot user by account ID, numeric Telegram ID or
+// Telegram username ("@" optional), the forms the send API's "to" takes.
+func ResolveRecipient(identifier string, bot TipBot) (*lnbits.User, error) {
+	id := strings.TrimPrefix(strings.TrimSpace(identifier), "@")
+	if accountID, ok := ParseAccountID(id); ok {
+		return GetUserByAccountID(accountID, bot)
+	}
+	if isTelegramID(id) {
+		n, err := strconv.ParseInt(id, 10, 64)
+		if err != nil {
+			return nil, err
+		}
+		return GetUserByTelegramID(n, bot)
+	}
+	return GetUserByTelegramUsername(id, bot)
 }

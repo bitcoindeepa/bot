@@ -79,7 +79,7 @@ func TestP2PInvoiceLockReleasedOnDailyLimit(t *testing.T) {
 	bot := p2pTestBot(t)
 	hash := strings.Repeat("aa", 32)
 
-	day := p2pDailyKey(111, time.Now())
+	day := p2pDailyKey("111", time.Now())
 	bot.Bunt.AddWithinLimit(day, 500000, 500000, 48*time.Hour) // today's limit already used
 
 	tr := &P2PTransfer{Base: storage.New(storage.ID(newP2PID())), Kind: P2PKindInvoice, Status: P2PProcessing,
@@ -107,7 +107,7 @@ func TestP2PRefreshAppliesSettlementOnce(t *testing.T) {
 	bot := p2pTestBot(t)
 	tgSends := fakeBackends(t, bot, `{"paid": false, "status": "failed", "details": {"status": "failed"}}`)
 
-	day := p2pDailyKey(111, time.Now())
+	day := p2pDailyKey("111", time.Now())
 	bot.Bunt.AddWithinLimit(day, 300000, 500000, 48*time.Hour) // includes this 100k transfer
 	tr := &P2PTransfer{Base: storage.New(storage.ID(newP2PID())), Kind: P2PKindInvoice, Status: P2PInFlight,
 		FromTelegramID: 111, PaymentHash: strings.Repeat("ab", 32), Amount: 100000, IdempotencyKey: "repro-key-2",
@@ -145,7 +145,7 @@ func TestP2PRefreshResolvesStuckProcessing(t *testing.T) {
 	t.Run("internal send that never created an invoice fails and refunds", func(t *testing.T) {
 		withP2PConfig(t)
 		bot := p2pTestBot(t)
-		day := p2pDailyKey(111, time.Now())
+		day := p2pDailyKey("111", time.Now())
 		bot.Bunt.AddWithinLimit(day, 1000, 500000, time.Hour)
 		tr := &P2PTransfer{Base: storage.New(storage.ID(newP2PID())), Kind: P2PKindInternal, Status: P2PProcessing,
 			FromTelegramID: 111, ToTelegramID: 222, Amount: 1000, IdempotencyKey: "stuck-1", DailyCounted: true, DailyKey: day}

@@ -133,7 +133,7 @@ func (s Service) executePendingTransaction(pendingTx *api.PendingTransaction) er
 		return fmt.Errorf("sender user %s no longer exists or has no wallet: %v", pendingTx.FromUsername, err)
 	}
 
-	toUser, err := telegram.GetUserByTelegramUsername(pendingTx.ToUsername, *s.bot)
+	toUser, err := telegram.ResolveRecipient(pendingTx.ToUsername, *s.bot)
 	if err != nil {
 		return fmt.Errorf("recipient user %s no longer exists or has no wallet: %v", pendingTx.ToUsername, err)
 	}
@@ -150,7 +150,7 @@ func (s Service) executePendingTransaction(pendingTx *api.PendingTransaction) er
 
 	// Create transaction memo
 	fromUserStr := telegram.GetUserStr(fromUser.Telegram)
-	toUserStr := telegram.GetUserStr(toUser.Telegram)
+	toUserStr := telegram.UserLabel(toUser)
 	transactionMemo := fmt.Sprintf("💸 Admin-approved API Send from %s to %s. TX ID: %s", fromUserStr, toUserStr, pendingTx.ID)
 	if pendingTx.Memo != "" {
 		transactionMemo += fmt.Sprintf(" Memo: %s", pendingTx.Memo)
@@ -180,8 +180,13 @@ func (s Service) executePendingTransaction(pendingTx *api.PendingTransaction) er
 		log.Warnf("[ADMIN] Failed to save executed transaction state: %v", err)
 	}
 
-	// Send notifications
+	// Send notifications (a wallet made in the app has no chat to notify)
 	fromUserStrMd := telegram.GetUserStrMd(fromUser.Telegram)
+	if !telegram.HasTelegram(toUser) {
+		log.Infof("[ADMIN] ✅ Admin-approved API Send executed: %s -> %s (%d sat) [TX: %s]",
+			fromUserStr, toUserStr, pendingTx.Amount, pendingTx.ID)
+		return nil
+	}
 	_, err = s.bot.Telegram.Send(toUser.Telegram, fmt.Sprintf("💰 You received %s from %s via admin-approved API payment", thirdparty.FormatSatsWithLKR(pendingTx.Amount), fromUserStrMd))
 	if err != nil {
 		log.Warnf("[ADMIN] Could not send notification to recipient: %v", err)

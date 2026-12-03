@@ -258,7 +258,7 @@ func LoadPendingTransaction(id string, bot *telegram.TipBot) (*PendingTransactio
 
 	// Invoice payments have no internal recipient user, so skip the lookup.
 	if pendingTx.PaymentType != "invoice" {
-		toUser, err := telegram.GetUserByTelegramUsername(pendingTx.ToUsername, *bot)
+		toUser, err := telegram.ResolveRecipient(pendingTx.ToUsername, *bot)
 		if err != nil {
 			log.Warnf("[ADMIN APPROVAL] Could not load to user @%s: %v", pendingTx.ToUsername, err)
 			// Continue with nil user - this will be handled in the calling functions
