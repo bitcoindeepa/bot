@@ -50,7 +50,7 @@ const accountId = uuidv5(String(telegramId), "484eb627-3584-4d97-af4a-5f90609c1f
 
 Send it in lower case, in the `8-4-4-4-12` form. The namespace never changes.
 
-**Wallets without Telegram.** A member who signs in without Telegram can get a wallet from `POST /api/v1/wallet` (§6.1.1). Its account ID is the one DCA BE chose (any UUID no Telegram wallet uses), and it has no Telegram ID:
+**Wallets without Telegram.** A member who signs in without Telegram can get a wallet from `POST /api/v1/wallet` (§6.1.1). Its account ID is the one DCA BE chose (any UUID except version 5, which is kept for Telegram wallets), and it has no Telegram ID:
 
 - Name it by `account_id` everywhere (`X-BDB-User`, `to_account_id`, `account_id` in §4.4, §4.5 and §4.7). Answers show `telegram_id: 0` and `username: ""`.
 - Balance, history, receiving, P2P sends (both ways), invoices and collect work as for any wallet.
@@ -515,7 +515,7 @@ Signed like §5.2, with `X-BDB-User: <account ID>` and an empty body. No Telegra
 
 → `201` for a new wallet, `200` if the account already has one (also when it is a Telegram wallet with that account ID). Same body as §6.1, with `telegram_id: 0`, `username: ""` and `created`.
 
-- `X-BDB-User` that isn't a lower-case account ID → `400 invalid_account_id`.
+- `X-BDB-User` that isn't a lower-case account ID, or is a version-5 UUID (those are Telegram wallets') → `400 invalid_account_id`.
 - At most 30 new wallets per minute (shared with §6.1); repeats per account share the read rate limit.
 - LNbits failing → `503 wallet_unavailable`; retry.
 

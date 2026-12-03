@@ -46,6 +46,7 @@ type CollectRequest struct {
 	Status          string    `json:"status"`
 	WalletID        string    `json:"wallet_id"`
 	ToTelegramID    int64     `json:"to_telegram_id"` // the collector's bot user
+	ToAccountID     string    `json:"to_account_id,omitempty"`
 	ToUsername      string    `json:"to_username,omitempty"`
 	ToName          string    `json:"to_name,omitempty"`
 	PayerTelegramID int64     `json:"payer_telegram_id"` // 0 for a wallet without Telegram
@@ -106,7 +107,7 @@ func (bot *TipBot) CollectCreate(walletID string, collector, payer *lnbits.User,
 	}
 	c := &CollectRequest{
 		Base: storage.New(storage.ID(newCollectID())), Status: CollectPending, WalletID: walletID,
-		ToTelegramID: collector.Telegram.ID, ToUsername: collector.Telegram.Username, ToName: DisplayName(collector.Telegram),
+		ToTelegramID: TelegramIDOf(collector), ToAccountID: AccountIDOf(collector), ToUsername: TelegramUsernameOf(collector), ToName: DisplayName(collector.Telegram),
 		PayerTelegramID: TelegramIDOf(payer), PayerAccountID: AccountIDOf(payer), PayerUsername: TelegramUsernameOf(payer),
 		Amount: amount, Memo: memo, ExternalID: externalID, ExpiresAt: time.Now().Add(CollectExpiry),
 	}
@@ -217,7 +218,7 @@ func (bot *TipBot) collectApprove(c *CollectRequest, payer *lnbits.User) (t *P2P
 	}
 	t = &P2PTransfer{
 		Base: storage.New(storage.ID(c.TransferID())), Kind: P2PKindInternal, Status: P2PProcessing,
-		FromTelegramID: TelegramIDOf(payer), FromAccountID: AccountIDOf(payer), ToTelegramID: c.ToTelegramID, ToUsername: c.ToUsername, ToName: c.ToName,
+		FromTelegramID: TelegramIDOf(payer), FromAccountID: AccountIDOf(payer), ToTelegramID: c.ToTelegramID, ToAccountID: c.ToAccountID, ToUsername: c.ToUsername, ToName: c.ToName,
 		Amount: c.Amount, Memo: c.Memo, IdempotencyKey: "collect:" + c.ID, CollectID: c.ID,
 	}
 	if err := bot.p2pSave(t); err != nil {

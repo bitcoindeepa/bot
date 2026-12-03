@@ -32,7 +32,7 @@ func (p *P2PService) collectResponse(c *telegram.CollectRequest, withExternalID 
 	resp := CollectResponse{
 		ID: c.ID, Status: c.Status, Amount: c.Amount, AmountLKR: thirdparty.FormatSatsWithLKR(c.Amount), Memo: c.Memo,
 		Payer:     recipient(c.PayerTelegramID, c.PayerAccount(), c.PayerUsername, ""),
-		Collector: recipient(c.ToTelegramID, "", c.ToUsername, c.ToName),
+		Collector: recipient(c.ToTelegramID, c.ToAccountID, c.ToUsername, c.ToName),
 		ExpiresAt: c.ExpiresAt, CreatedAt: c.CreatedAt,
 	}
 	if withExternalID {

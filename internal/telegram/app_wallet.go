@@ -30,48 +30,71 @@ func lnbitsAppUsername(accountID string) string {
 
 // CreateAppWallet creates the wallet of an account without Telegram, or
 // returns the one it already has (created is then false). accountID must be a
-// canonical account ID that no Telegram wallet uses.
+// canonical account ID and not a version-5 UUID: those are Telegram wallets'
+// (TelegramAccountID), and taking one would block that Telegram user's wallet.
+//
+// It is safe to retry. The LNbits user is saved as soon as LNbits makes it,
+// so a create that failed after that resumes with the same LNbits user
+// instead of asking LNbits for a second one with the same username.
 func (bot *TipBot) CreateAppWallet(accountID string) (u *lnbits.User, created bool, err error) {
 	id, ok := ParseAccountID(accountID)
-	if !ok || id != accountID {
-		return nil, false, p2pErr("invalid_account_id", "account_id must be a lower-case UUID.")
+	if !ok || id != accountID || id[14] == '5' {
+		return nil, false, p2pErr("invalid_account_id", "account_id must be a lower-case UUID, not version 5.")
 	}
+	unavailable := p2pErr("wallet_unavailable", "Could not create the wallet. Try again.")
 	// The same lock as P2PInit uses for a Telegram user, keyed by the account.
 	mutex.Lock(id)
 	defer mutex.Unlock(id)
 
-	// Already there (a repeat, or a Telegram wallet with this account ID).
-	existing, err := GetUserByAccountID(id, *bot)
-	if err == nil {
-		return existing, false, nil
-	}
-	if !errors.Is(err, gorm.ErrRecordNotFound) {
+	user := &lnbits.User{}
+	err = bot.DB.Users.Where("account_id = ?", id).First(user).Error
+	switch {
+	case err == nil && (HasTelegram(user) || hasWallet(user)):
+		return user, false, nil // a repeat
+	case err == nil:
+		// An earlier create stopped after LNbits made the user: finish it.
+		log.Warnf("[CreateAppWallet] Finishing the wallet of %s (LNbits user %s)", id, user.ID)
+	case errors.Is(err, gorm.ErrRecordNotFound):
+		lnUser, err := bot.Client.CreateUserWithInitialWallet(lnbitsAppUsername(id),
+			fmt.Sprintf("app %s", id), internal.Configuration.Lnbits.AdminId, "")
+		if lnUser.ID == "" {
+			log.Errorf("[CreateAppWallet] Could not create the LNbits user for %s: %v", id, err)
+			return nil, false, unavailable
+		}
+		if err != nil {
+			// LNbits made the user but a later step (its wallet) failed. Keep it.
+			log.Warnf("[CreateAppWallet] LNbits user %s for %s is not ready: %v", lnUser.ID, id, err)
+		}
+		// Saved without a wallet: lookups skip it (hasWallet) until it is done.
+		user = &lnbits.User{Name: id, AccountID: id, ID: lnUser.ID, Wallet: &lnbits.Wallet{}, CreatedAt: time.Now()}
+		if err := bot.DB.Users.Create(user).Error; err != nil {
+			log.Errorf("[CreateAppWallet] Could not save LNbits user %s for %s: %v", user.ID, id, err)
+			return nil, false, unavailable
+		}
+	default:
 		log.Errorf("[CreateAppWallet] Could not look up account %s: %v", id, err)
-		return nil, false, p2pErr("wallet_unavailable", "Could not create the wallet. Try again.")
+		return nil, false, unavailable
 	}
 
-	user := &lnbits.User{Name: id, AccountID: id}
-	lnUser, err := bot.Client.CreateUserWithInitialWallet(lnbitsAppUsername(id),
-		fmt.Sprintf("app %s", id), internal.Configuration.Lnbits.AdminId, "")
-	if err != nil {
-		log.Errorf("[CreateAppWallet] Could not create the LNbits user for %s: %v", id, err)
-		return nil, false, p2pErr("wallet_unavailable", "Could not create the wallet. Try again.")
-	}
-	user.ID = lnUser.ID
 	wallets, err := bot.Client.Wallets(*user)
 	if err != nil || len(wallets) == 0 {
-		log.Errorf("[CreateAppWallet] Could not read the new wallet of %s: %v", id, err)
-		return nil, false, p2pErr("wallet_unavailable", "Could not create the wallet. Try again.")
+		log.Errorf("[CreateAppWallet] Could not read the wallet of %s (LNbits user %s): %v", id, user.ID, err)
+		return nil, false, unavailable
 	}
 	user.Wallet = &wallets[0]
 	user.AnonID = fmt.Sprint(str.Int32Hash(user.ID))
 	user.AnonIDSha256 = str.AnonIdSha256(user)
 	user.UUID = str.UUIDSha256(user)
 	user.Initialized = true
-	user.CreatedAt = time.Now()
 	if err := UpdateUserRecord(user, *bot); err != nil {
-		return nil, false, p2pErr("wallet_unavailable", "Could not save the wallet. Try again.")
+		log.Errorf("[CreateAppWallet] Could not save the wallet of %s (LNbits user %s): %v", id, user.ID, err)
+		return nil, false, unavailable
 	}
 	log.Infof("[⭐️ app wallet] New wallet for account %s", id)
 	return user, true, nil
+}
+
+// hasWallet reports whether u has a usable LNbits wallet.
+func hasWallet(u *lnbits.User) bool {
+	return u.Wallet != nil && u.Wallet.ID != "" && u.Wallet.Adminkey != ""
 }

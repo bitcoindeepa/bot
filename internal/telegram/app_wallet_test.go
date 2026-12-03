@@ -32,7 +32,8 @@ type fakeLNbits struct {
 		wallet string
 		msat   int64
 	}
-	newUsers int
+	newUsers    int
+	failWallets int // fail this many wallet reads
 }
 
 func (f *fakeLNbits) addWallet(adminKey, inKey string, sats int64) {
@@ -56,6 +57,10 @@ func (f *fakeLNbits) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPost && r.URL.Path == "/users/api/v1/user":
 		f.newUsers++
 		json.NewEncoder(w).Encode(map[string]string{"id": "lnb-app"})
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/users/api/v1/user/") && f.failWallets > 0:
+		f.failWallets--
+		w.WriteHeader(http.StatusBadGateway)
+		w.Write([]byte(`{"detail":"down"}`))
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/users/api/v1/user/"):
 		f.balances["adm-app"] = 0
 		f.keyOf["adm-app"], f.keyOf["in-app"] = "adm-app", "adm-app"
@@ -266,5 +271,36 @@ func TestNoRecipient(t *testing.T) {
 	}
 	if GetUserStr(nil) != "unknown" || DisplayName(nil) != "" {
 		t.Fatal("nil-safe names")
+	}
+}
+
+// A create that failed after LNbits made the user finishes on the next try,
+// with the same LNbits user.
+func TestAppWalletResumesCreate(t *testing.T) {
+	bot, fake := appWalletBot(t)
+	account := "0b7d0c1e-2f3a-4b5c-8d9e-0f1a2b3c4d5e"
+	fake.failWallets = 2 // the read inside CreateUserWithInitialWallet and ours
+	if _, _, err := bot.CreateAppWallet(account); err == nil {
+		t.Fatal("create with LNbits failing worked")
+	}
+	if _, err := GetUserByAccountID(account, *bot); err == nil {
+		t.Fatal("an unfinished wallet can be looked up")
+	}
+	u, created, err := bot.CreateAppWallet(account)
+	if err != nil || !created || u.Wallet.ID != "w-app" || u.ID != "lnb-app" || fake.newUsers != 1 {
+		t.Fatalf("resume: created=%v err=%v lnbits users=%d", created, err, fake.newUsers)
+	}
+}
+
+// A version-5 account ID belongs to a Telegram wallet, so an app wallet can't take one.
+func TestAppWalletRefusesTelegramAccountIDs(t *testing.T) {
+	bot, fake := appWalletBot(t)
+	for _, id := range []string{TelegramAccountID(111), TelegramAccountID(424242)} {
+		if _, _, err := bot.CreateAppWallet(id); err == nil {
+			t.Fatalf("%s accepted", id)
+		}
+	}
+	if fake.newUsers != 0 {
+		t.Fatal("LNbits was asked for a user")
 	}
 }
