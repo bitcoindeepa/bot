@@ -17,9 +17,10 @@ const maxHistoryWindow = 1000
 
 // UserTransactionsRequest represents the JSON request for the user transactions API
 type UserTransactionsRequest struct {
-	TelegramID int64 `json:"telegram_id"` // Telegram user ID
-	Limit      int   `json:"limit"`       // Optional: max transactions to return (default 100, max 250)
-	Offset     int   `json:"offset"`      // Optional: number of transactions to skip for pagination
+	TelegramID int64  `json:"telegram_id"`          // Telegram user ID
+	AccountID  string `json:"account_id,omitempty"` // or the account ID instead
+	Limit      int    `json:"limit"`                // Optional: max transactions to return (default 100, max 250)
+	Offset     int    `json:"offset"`               // Optional: number of transactions to skip for pagination
 }
 
 // UserTransactionData is one entry in a user's history: an internal transfer
@@ -48,6 +49,7 @@ type UserTransactionData struct {
 type UserTransactionsResponse struct {
 	Success      bool                  `json:"success"`
 	TelegramID   int64                 `json:"telegram_id"`
+	AccountID    string                `json:"account_id,omitempty"`
 	Count        int                   `json:"count"`
 	Limit        int                   `json:"limit"`
 	Offset       int                   `json:"offset"`
@@ -65,6 +67,18 @@ func (s Service) UserTransactions(w http.ResponseWriter, r *http.Request) {
 		log.Errorf("[api/usertransactions] Invalid JSON request: %v", err)
 		RespondError(w, "Invalid JSON request")
 		return
+	}
+
+	if req.AccountID != "" {
+		id, msg := s.telegramIDForAccount(req.TelegramID, req.AccountID)
+		if msg != "" {
+			log.Warnf("[api/usertransactions] Account %q: %s", req.AccountID, msg)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			json.NewEncoder(w).Encode(UserTransactionsResponse{Success: false, Transactions: []UserTransactionData{}, Message: msg})
+			return
+		}
+		req.TelegramID = id
 	}
 
 	// Validate request
@@ -156,6 +170,7 @@ func (s Service) UserTransactions(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(UserTransactionsResponse{
 		Success:      true,
 		TelegramID:   req.TelegramID,
+		AccountID:    accountIDOf(user),
 		Count:        len(transactions),
 		Limit:        limit,
 		Offset:       offset,

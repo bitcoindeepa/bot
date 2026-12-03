@@ -137,6 +137,11 @@ func ColumnMigrationTasks(db *gorm.DB) error {
 		err = database.MigrateUUIDSha265Hash(db)
 	}
 
+	// account_id (2026-12): set for every Telegram wallet that has none yet
+	if err == nil {
+		err = migrateAccountIDs(db)
+	}
+
 	// todo -- add more database field migrations here in the future
 	return err
 }
@@ -362,6 +367,10 @@ func UpdateUserRecord(user *lnbits.User, bot TipBot) error {
 		user.UUID = str.UUIDSha256(user)
 		log.Errorf("[UpdateUserRecord] UUID empty! Setting to: %s", user.UUID)
 	}
+
+	// A user saved from an object loaded before it had an account ID keeps
+	// the same ID the migration gives it.
+	setAccountID(user)
 
 	tx := bot.DB.Users.Save(user)
 	if tx.Error != nil {
