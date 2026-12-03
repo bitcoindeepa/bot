@@ -430,7 +430,12 @@ func (p *P2PService) Send(w http.ResponseWriter, r *http.Request) {
 			p2pFail(w, http.StatusBadRequest, "invalid_recipient", "Send to_telegram_id or to_account_id, not both.")
 			return
 		}
-		to, err := p.Bot.P2PResolve(req.ToAccountID)
+		accountID, ok := telegram.ParseAccountID(req.ToAccountID)
+		if !ok {
+			p2pFail(w, http.StatusBadRequest, "invalid_recipient", "to_account_id must be an account ID.")
+			return
+		}
+		to, err := p.Bot.P2PResolve(accountID)
 		if err != nil {
 			p2pWriteErr(w, err)
 			return
