@@ -98,6 +98,11 @@ func TestP2PSendToAccountIDChecks(t *testing.T) {
 	if rec := send(`{"to_telegram_id":222,"to_account_id":"` + bob + `","amount":10,"idempotency_key":"k-123456789"}`); rec.Code != http.StatusBadRequest || errCode(rec) != "invalid_recipient" {
 		t.Fatalf("both recipients: %d %s", rec.Code, errCode(rec))
 	}
+	for _, notAccount := range []string{"bob", "@bob", "222"} {
+		if rec := send(`{"to_account_id":"` + notAccount + `","amount":10,"idempotency_key":"k-123456789"}`); rec.Code != http.StatusBadRequest || errCode(rec) != "invalid_recipient" {
+			t.Fatalf("to_account_id %q: %d %s", notAccount, rec.Code, errCode(rec))
+		}
+	}
 	if rec := send(`{"to_account_id":"` + telegram.TelegramAccountID(999) + `","amount":10,"idempotency_key":"k-123456789"}`); rec.Code != http.StatusNotFound || errCode(rec) != "recipient_not_found" {
 		t.Fatalf("unknown account: %d %s", rec.Code, errCode(rec))
 	}

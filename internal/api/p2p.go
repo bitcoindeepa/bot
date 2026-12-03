@@ -435,7 +435,7 @@ func (p *P2PService) Send(w http.ResponseWriter, r *http.Request) {
 		}
 		accountID, ok := telegram.ParseAccountID(req.ToAccountID)
 		if !ok {
-			p2pFail(w, http.StatusBadRequest, "invalid_recipient", "to_account_id is not an account ID.")
+			p2pFail(w, http.StatusBadRequest, "invalid_recipient", "to_account_id must be an account ID.")
 			return
 		}
 		toRef = accountID
