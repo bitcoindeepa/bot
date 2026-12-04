@@ -24,6 +24,10 @@ import (
 // at most 20 letters, digits, "." and "_", so it is "a" plus the first 19 hex
 // digits of the account ID. It can't clash with a Telegram wallet, whose
 // LNbits username is its numeric Telegram ID.
+//
+// The DCA backend issues version-4 (random) account IDs, so those 19 digits
+// hold about 72 random bits. A time-ordered UUID (v7) would leave only ~22
+// random bits in them: change this before the backend ever switches.
 func lnbitsAppUsername(accountID string) string {
 	return "a" + strings.ReplaceAll(accountID, "-", "")[:19]
 }

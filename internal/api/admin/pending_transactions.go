@@ -133,7 +133,7 @@ func (s Service) executePendingTransaction(pendingTx *api.PendingTransaction) er
 		return fmt.Errorf("sender user %s no longer exists or has no wallet: %v", pendingTx.FromUsername, err)
 	}
 
-	toUser, err := telegram.ResolveRecipient(pendingTx.ToUsername, *s.bot)
+	toUser, err := telegram.ApprovalRecipient(pendingTx.ToAccountID, pendingTx.ToUsername, *s.bot)
 	if err != nil {
 		return fmt.Errorf("recipient user %s no longer exists or has no wallet: %v", pendingTx.ToUsername, err)
 	}

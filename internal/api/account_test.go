@@ -48,10 +48,11 @@ func accountService(t *testing.T) *P2PService {
 		t.Fatal(err)
 	}
 	return &P2PService{
-		Bot:      &telegram.TipBot{DB: &telegram.Databases{Users: db}, Bunt: bunt, Telegram: tg},
-		payRate:  newRateLimiter(100, time.Minute),
-		readRate: newRateLimiter(100, time.Minute),
-		pollRate: newRateLimiter(100, time.Minute),
+		Bot:        &telegram.TipBot{DB: &telegram.Databases{Users: db}, Bunt: bunt, Telegram: tg},
+		payRate:    newRateLimiter(100, time.Minute),
+		readRate:   newRateLimiter(100, time.Minute),
+		pollRate:   newRateLimiter(100, time.Minute),
+		newWallets: newRateLimiter(100, time.Minute),
 	}
 }
 
@@ -163,6 +164,26 @@ func TestCreateWalletNeedsAccountID(t *testing.T) {
 	p.CreateWallet(rec, p2pRequestV2(http.MethodPost, "/api/v1/wallet", "", "111", testServiceKey))
 	if rec.Code != http.StatusBadRequest || errCode(rec) != "invalid_account_id" {
 		t.Fatalf("Telegram ID: %d %s", rec.Code, errCode(rec))
+	}
+	// An upper-case header is refused like on every endpoint, not created in
+	// lower case; a v5 ID belongs to a Telegram wallet.
+	for _, c := range []struct {
+		user string
+		code int
+	}{
+		{strings.ToUpper("0b7d0c1e-2f3a-4b5c-8d9e-0f1a2b3c4d5e"), http.StatusUnauthorized},
+		{telegram.TelegramAccountID(333), http.StatusBadRequest},
+	} {
+		rec := httptest.NewRecorder()
+		p.CreateWallet(rec, p2pRequestV2(http.MethodPost, "/api/v1/wallet", "", c.user, testServiceKey))
+		if rec.Code != c.code {
+			t.Fatalf("%s: %d %s", c.user, rec.Code, errCode(rec))
+		}
+	}
+	var n int64
+	p.Bot.DB.Users.Model(&lnbits.User{}).Count(&n)
+	if n != 2 {
+		t.Fatalf("%d users, want the 2 we started with", n)
 	}
 }
 

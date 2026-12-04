@@ -202,8 +202,8 @@ the CeyPass sign-in itself. Signed like every other call, with
 `telegram_id: 0`, `username: ""`, `created`, and `201`/`200`.
 
 Such a wallet works everywhere else (name it by account ID), but the bot can't
-message its owner: no receipts, and confirms in the bot chat must happen in the
-app. `400 invalid_account_id` if `X-BDB-User` isn't an account ID; `503
+message its owner: no receipts, and collect requests are paid in the app.
+`400 invalid_account_id` if `X-BDB-User` isn't an account ID; `503
 wallet_unavailable` if LNbits fails.
 
 ### `GET /me`

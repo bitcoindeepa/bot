@@ -38,7 +38,8 @@ type TransactionAnalyticsResponse struct {
 
 // ExternalPaymentData represents external LNbits payment data
 type ExternalPaymentData struct {
-	UserID        int64  `json:"user_id"`
+	UserID        int64  `json:"user_id"`    // 0 for a wallet without Telegram
+	AccountID     string `json:"account_id"` // set for every wallet
 	Username      string `json:"username"`
 	CheckingID    string `json:"checking_id"`
 	Pending       bool   `json:"pending"`
@@ -61,6 +62,8 @@ type InternalTransactionData struct {
 	Time        string `json:"time"`
 	FromID      int64  `json:"from_id"`
 	ToID        int64  `json:"to_id"`
+	FromAccount string `json:"from_account_id,omitempty"`
+	ToAccount   string `json:"to_account_id,omitempty"`
 	FromUser    string `json:"from_user"`
 	ToUser      string `json:"to_user"`
 	Type        string `json:"type"`
@@ -210,7 +213,9 @@ func (s Service) GetTransactionAnalytics(w http.ResponseWriter, r *http.Request)
 		targetUsers = allUsers
 	}
 
-	uniqueUserMap := make(map[int64]bool)
+	// Keyed like per-user state (UserKey), so app wallets, which have no
+	// Telegram ID, each count once.
+	uniqueUserMap := make(map[string]bool)
 
 	// Fetch external payments from LNbits with configurable limit+offset
 	if includeExternal {
@@ -224,7 +229,7 @@ func (s Service) GetTransactionAnalytics(w http.ResponseWriter, r *http.Request)
 				continue
 			}
 
-			uniqueUserMap[telegram.TelegramIDOf(user)] = true
+			uniqueUserMap[telegram.UserKey(user)] = true
 
 			payments, err := fetchPaymentsWithRateLimit(r.Context(), s, user, limit+offset)
 			if err != nil {
@@ -260,6 +265,7 @@ func (s Service) GetTransactionAnalytics(w http.ResponseWriter, r *http.Request)
 
 				externalPayment := ExternalPaymentData{
 					UserID:      telegram.TelegramIDOf(user),
+					AccountID:   telegram.AccountIDOf(user),
 					Username:    telegram.TelegramUsernameOf(user),
 					CheckingID:  payment.CheckingID,
 					Pending:     payment.Pending,
@@ -316,22 +322,24 @@ func (s Service) GetTransactionAnalytics(w http.ResponseWriter, r *http.Request)
 			log.Errorf("[Analytics] Error fetching internal transactions: %s", dbQuery.Error)
 		} else {
 			for _, tx := range internalTxs {
-				uniqueUserMap[tx.FromId] = true
-				uniqueUserMap[tx.ToId] = true
+				uniqueUserMap[telegram.RefKey(tx.FromId, tx.FromAccount)] = true
+				uniqueUserMap[telegram.RefKey(tx.ToId, tx.ToAccount)] = true
 
 				internalTx := InternalTransactionData{
-					ID:       tx.ID,
-					Time:     tx.Time.Format(time.RFC3339),
-					FromID:   tx.FromId,
-					ToID:     tx.ToId,
-					FromUser: tx.FromUser,
-					ToUser:   tx.ToUser,
-					Type:     tx.Type,
-					Amount:   tx.Amount,
-					ChatID:   tx.ChatID,
-					ChatName: tx.ChatName,
-					Memo:     tx.Memo,
-					Success:  tx.Success,
+					ID:          tx.ID,
+					Time:        tx.Time.Format(time.RFC3339),
+					FromID:      tx.FromId,
+					ToID:        tx.ToId,
+					FromAccount: tx.FromAccount,
+					ToAccount:   tx.ToAccount,
+					FromUser:    tx.FromUser,
+					ToUser:      tx.ToUser,
+					Type:        tx.Type,
+					Amount:      tx.Amount,
+					ChatID:      tx.ChatID,
+					ChatName:    tx.ChatName,
+					Memo:        tx.Memo,
+					Success:     tx.Success,
 				}
 
 				response.InternalTxs = append(response.InternalTxs, internalTx)
@@ -431,6 +439,7 @@ func (s Service) GetUserTransactionHistory(w http.ResponseWriter, r *http.Reques
 
 				externalPayment := ExternalPaymentData{
 					UserID:      telegram.TelegramIDOf(user),
+					AccountID:   telegram.AccountIDOf(user),
 					Username:    telegram.TelegramUsernameOf(user),
 					CheckingID:  payment.CheckingID,
 					Pending:     payment.Pending,
@@ -468,18 +477,20 @@ func (s Service) GetUserTransactionHistory(w http.ResponseWriter, r *http.Reques
 
 	for _, tx := range internalTxs {
 		internalTx := InternalTransactionData{
-			ID:       tx.ID,
-			Time:     tx.Time.Format(time.RFC3339),
-			FromID:   tx.FromId,
-			ToID:     tx.ToId,
-			FromUser: tx.FromUser,
-			ToUser:   tx.ToUser,
-			Type:     tx.Type,
-			Amount:   tx.Amount,
-			ChatID:   tx.ChatID,
-			ChatName: tx.ChatName,
-			Memo:     tx.Memo,
-			Success:  tx.Success,
+			ID:          tx.ID,
+			Time:        tx.Time.Format(time.RFC3339),
+			FromID:      tx.FromId,
+			ToID:        tx.ToId,
+			FromAccount: tx.FromAccount,
+			ToAccount:   tx.ToAccount,
+			FromUser:    tx.FromUser,
+			ToUser:      tx.ToUser,
+			Type:        tx.Type,
+			Amount:      tx.Amount,
+			ChatID:      tx.ChatID,
+			ChatName:    tx.ChatName,
+			Memo:        tx.Memo,
+			Success:     tx.Success,
 		}
 
 		response.InternalTxs = append(response.InternalTxs, internalTx)

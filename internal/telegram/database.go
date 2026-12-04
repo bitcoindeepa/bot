@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"runtime/debug"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/LightningTipBot/LightningTipBot/internal/database"
@@ -209,6 +210,11 @@ func AutoMigration() *Databases {
 
 func GetUserByTelegramUsername(toUserStrWithoutAt string, bot TipBot) (*lnbits.User, error) {
 	toUserDb := &lnbits.User{}
+	// An empty username would match every wallet without one (app wallets,
+	// Telegram users who never set one): never look it up.
+	if strings.TrimSpace(toUserStrWithoutAt) == "" {
+		return nil, fmt.Errorf("[GetUserByTelegramUsername] empty username")
+	}
 	// return error if username is too long
 	if len(toUserStrWithoutAt) > 100 {
 		return nil, fmt.Errorf("[GetUserByTelegramUsername] Telegram username is too long: %s..", toUserStrWithoutAt[:100])

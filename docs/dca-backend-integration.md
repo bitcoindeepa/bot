@@ -54,7 +54,7 @@ Send it in lower case, in the `8-4-4-4-12` form (`X-BDB-User` in any other form 
 
 - Name it by `account_id` everywhere (`X-BDB-User`, `to_account_id`, `account_id` in §4.4, §4.5 and §4.7). Answers show `telegram_id: 0` and `username: ""`.
 - Balance, history, receiving, P2P sends (both ways), invoices and collect work as for any wallet.
-- The bot can't message the member: no receipts, and anything that needs a confirm in the bot chat (sends over the daily confirm threshold, Pay on a collect request in the chat) has to be done in the app.
+- The bot can't message the member: no receipts, and a collect request is paid in the app (there is no Pay button in a chat they don't have).
 - Linking Telegram to such a wallet later isn't supported yet.
 
 ### 1.2 The two keys
@@ -511,11 +511,11 @@ The **login** call, and the only one that carries the Telegram credential (§5.1
 
 Off unless the bot has `api.p2p.app_wallets: true` (the route doesn't exist otherwise). Keep it off in production until the bot checks the CeyPass sign-in itself: until then anyone holding the P2P key can create wallets.
 
-Signed like §5.2, with `X-BDB-User: <account ID>` and an empty body. No Telegram credential. Safe to repeat.
+Signed like §5.2, with `X-BDB-User: <account ID>` and an empty body. Use a random (version-4) UUID as the account ID: the wallet's LNbits name is built from its first 19 hex digits, which in a time-ordered UUID (v7) are mostly the timestamp. No Telegram credential. Safe to repeat.
 
-→ `201` for a new wallet, `200` if the account already has one (also when it is a Telegram wallet with that account ID). Same body as §6.1, with `telegram_id: 0`, `username: ""` and `created`.
+→ `201` for a new wallet, `200` if the account already has one. Same body as §6.1, with `telegram_id: 0`, `username: ""` and `created`.
 
-- `X-BDB-User` that isn't a lower-case account ID, or is a version-5 UUID (those are Telegram wallets') → `400 invalid_account_id`.
+- `X-BDB-User` not in its exact form (an account ID in upper case, a padded number) → `401 unauthorized`, as on every endpoint. A Telegram ID, or a version-5 UUID (those are Telegram wallets') → `400 invalid_account_id`.
 - At most 30 new wallets per minute (shared with §6.1); repeats per account share the read rate limit.
 - LNbits failing → `503 wallet_unavailable`; retry.
 

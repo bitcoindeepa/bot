@@ -191,7 +191,11 @@ func UserKey(u *lnbits.User) string {
 
 // refKey is UserKey for a user named by Telegram ID or, without one, by
 // account ID.
-func refKey(telegramID int64, accountID string) string {
+func refKey(telegramID int64, accountID string) string { return RefKey(telegramID, accountID) }
+
+// RefKey is UserKey for a user named by Telegram ID and account ID, as a
+// transaction records them.
+func RefKey(telegramID int64, accountID string) string {
 	if telegramID > 0 {
 		return strconv.FormatInt(telegramID, 10)
 	}
@@ -239,6 +243,17 @@ func ResolveRecipient(identifier string, bot TipBot) (*lnbits.User, error) {
 		return GetUserByTelegramID(n, bot)
 	}
 	return GetUserByTelegramUsername(id, bot)
+}
+
+// ApprovalRecipient finds the recipient of a send that waited for approval:
+// by the account ID captured when it was requested, so a username that changed
+// hands meanwhile can't redirect it. Requests saved before account IDs were
+// captured (at most a day old) still resolve by identifier.
+func ApprovalRecipient(accountID, identifier string, bot TipBot) (*lnbits.User, error) {
+	if accountID != "" {
+		return GetUserByAccountID(accountID, bot)
+	}
+	return ResolveRecipient(identifier, bot)
 }
 
 // ErrNoRecipient: the recipient was blank (or only "@").

@@ -3,7 +3,6 @@ package telegram
 import (
 	"fmt"
 	"regexp"
-	"strconv"
 	"time"
 
 	"github.com/LightningTipBot/LightningTipBot/internal"
@@ -58,6 +57,7 @@ type APIApprovalData struct {
 	TransactionID   string       `json:"transaction_id"`
 	FromUser        *lnbits.User `json:"from_user"`
 	ToUsername      string       `json:"to_username"`
+	ToAccountID     string       `json:"to_account_id,omitempty"` // the recipient when requested: approval pays this account, never whoever has ToUsername by then
 	Amount          int64        `json:"amount"`
 	Memo            string       `json:"memo"`
 	PaymentType     string       `json:"payment_type,omitempty"` // "invoice" for bolt11 payments; empty for internal transfers
@@ -126,7 +126,7 @@ func (bot *TipBot) approveAPITransactionHandler(ctx intercept.Context) (intercep
 	}
 
 	// Get recipient user
-	toUser, err := ResolveRecipient(approvalData.ToUsername, *bot)
+	toUser, err := ApprovalRecipient(approvalData.ToAccountID, approvalData.ToUsername, *bot)
 	if err != nil {
 		log.Errorf("[approveAPITransactionHandler] Could not find recipient user %s: %v", approvalData.ToUsername, err)
 		bot.tryEditMessage(ctx.Callback().Message, "❌ Approval failed: recipient not found", &tb.ReplyMarkup{})
@@ -424,18 +424,18 @@ func apiRecipientMention(username string) string {
 }
 
 // CreateAPIApprovalRequest creates an approval request for API transaction (similar to send confirmation)
-func CreateAPIApprovalRequest(bot *TipBot, fromUser *lnbits.User, toUsername string, amount int64, memo string, transactionID string, clientIP string, expiresAt time.Time) error {
-	// Check if toUsername is actually a user ID and get the actual username
-	actualUsername := toUsername
-	if isTelegramID(toUsername) {
-		// It's a Telegram ID, get the user and use their username
-		telegramID, err := strconv.ParseInt(toUsername, 10, 64)
-		if err == nil {
-			toUser, err := GetUserByTelegramID(telegramID, *bot)
-			if err == nil && toUser.Telegram.Username != "" {
-				actualUsername = toUser.Telegram.Username
-			}
-		}
+//
+// toUser is the recipient the request resolved: approval pays that account
+// (by its account ID), whatever toIdentifier names by then.
+func CreateAPIApprovalRequest(bot *TipBot, fromUser, toUser *lnbits.User, toIdentifier string, amount int64, memo string, transactionID string, clientIP string, expiresAt time.Time) error {
+	toAccountID := AccountIDOf(toUser)
+	if toAccountID == "" {
+		return fmt.Errorf("recipient has no account ID")
+	}
+	// The username is for display only.
+	actualUsername := toIdentifier
+	if name := TelegramUsernameOf(toUser); name != "" {
+		actualUsername = name
 	}
 
 	// Create confirmation text (same format as /send command). The message is
@@ -459,7 +459,8 @@ func CreateAPIApprovalRequest(bot *TipBot, fromUser *lnbits.User, toUsername str
 		Base:          storage.New(storage.ID(id)),
 		TransactionID: transactionID,
 		FromUser:      fromUser,
-		ToUsername:    actualUsername, // Use the actual username instead of the original toUsername
+		ToUsername:    actualUsername, // display only
+		ToAccountID:   toAccountID,
 		Amount:        amount,
 		Memo:          memo,
 		Message:       confirmText,

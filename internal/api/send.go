@@ -136,7 +136,8 @@ func (s Service) Send(w http.ResponseWriter, r *http.Request) {
 	fromUsername := wallet.Username
 
 	// Validate request
-	if req.To == "" {
+	if strings.TrimPrefix(strings.TrimSpace(req.To), "@") == "" {
+		// "@" alone would otherwise look up the empty username.
 		RespondError(w, "Missing 'to' field")
 		return
 	}
@@ -313,7 +314,7 @@ func (s Service) Send(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Send approval request using Telegram callback buttons (same as /send command)
-		err = telegram.CreateAPIApprovalRequest(s.Bot, fromUser, toIdentifier, req.Amount, req.Memo, pendingTx.ID, clientIP, pendingTx.ExpiryTime)
+		err = telegram.CreateAPIApprovalRequest(s.Bot, fromUser, toUser, toIdentifier, req.Amount, req.Memo, pendingTx.ID, clientIP, pendingTx.ExpiryTime)
 		if err != nil {
 			log.Errorf("[api/send] Failed to send approval request: %v", err)
 			abandonPendingTransaction(s.Bot, pendingTx)
