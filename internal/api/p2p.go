@@ -245,6 +245,12 @@ func p2pServiceUser(w http.ResponseWriter, r *http.Request) (string, bool) {
 		p2pFail(w, http.StatusUnauthorized, "unauthorized", "X-BDB-User is required.")
 		return "", false
 	}
+	// One rule for every endpoint (CollectAuthMiddleware too): the header is
+	// signed, so it must be the exact form we look up.
+	if !validUserRef(raw) {
+		p2pFail(w, http.StatusUnauthorized, "unauthorized", "X-BDB-User must be a numeric Telegram user ID or a lower-case account ID.")
+		return "", false
+	}
 	if accountID, ok := telegram.ParseAccountID(raw); ok {
 		return accountID, true
 	}

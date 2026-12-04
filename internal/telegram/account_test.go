@@ -1,6 +1,7 @@
 package telegram
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/LightningTipBot/LightningTipBot/internal/lnbits"
@@ -103,5 +104,31 @@ func TestSetAccountID(t *testing.T) {
 	setAccountID(none)
 	if none.AccountID != "" {
 		t.Fatal("a wallet without Telegram got an account ID")
+	}
+}
+
+// When old data stops the unique index, a lookup by an account ID that two
+// rows share is refused rather than picking one of them.
+func TestGetUserByAccountIDRefusesDuplicates(t *testing.T) {
+	bot := p2pTestBot(t) // user 111
+	db := bot.DB.Users
+	if err := db.Migrator().DropColumn(&lnbits.User{}, "account_id"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrator().AddColumn(&lnbits.User{}, "AccountID"); err != nil {
+		t.Fatal(err)
+	}
+	twin := &lnbits.User{Name: "twin", ID: "lnb-twin", Telegram: &tb.User{ID: 111}, Wallet: &lnbits.Wallet{ID: "w-twin"}}
+	if err := db.Create(twin).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateAccountIDs(db); err != nil {
+		t.Fatal(err)
+	}
+	if db.Migrator().HasIndex(&lnbits.User{}, accountIDIndex) {
+		t.Fatal("unique index built over duplicate rows")
+	}
+	if _, err := GetUserByAccountID(TelegramAccountID(111), *bot); !errors.Is(err, ErrAmbiguousAccountID) {
+		t.Fatalf("got %v, want ErrAmbiguousAccountID", err)
 	}
 }
