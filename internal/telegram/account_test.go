@@ -2,6 +2,7 @@ package telegram
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/LightningTipBot/LightningTipBot/internal/lnbits"
@@ -130,5 +131,83 @@ func TestGetUserByAccountIDRefusesDuplicates(t *testing.T) {
 	}
 	if _, err := GetUserByAccountID(TelegramAccountID(111), *bot); !errors.Is(err, ErrAmbiguousAccountID) {
 		t.Fatalf("got %v, want ErrAmbiguousAccountID", err)
+	}
+}
+
+// A blank recipient ("", "@") never matches a wallet that has no username.
+func TestResolveRecipientRefusesBlank(t *testing.T) {
+	bot := p2pTestBot(t) // 111 alice
+	noName := &lnbits.User{Name: "222", ID: "lnb-2", Initialized: true, AnonID: "2", AnonIDSha256: "0xbob", UUID: "1xbob",
+		Telegram: &tb.User{ID: 222, FirstName: "Bob"}, Wallet: &lnbits.Wallet{ID: "w2", Adminkey: "adm2"}}
+	if err := bot.DB.Users.Create(noName).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, blank := range []string{"", "@", " ", " @ "} {
+		if u, err := ResolveRecipient(blank, *bot); err == nil {
+			t.Fatalf("ResolveRecipient(%q) found %s", blank, u.Name)
+		}
+		if u, err := GetUserByTelegramUsername(strings.TrimSpace(blank), *bot); err == nil {
+			t.Fatalf("GetUserByTelegramUsername(%q) found %s", blank, u.Name)
+		}
+	}
+}
+
+// An approved send pays the account captured at request time, even if its
+// username has since passed to someone else.
+func TestApprovalRecipientUsesCapturedAccount(t *testing.T) {
+	bot := p2pTestBot(t) // 111 alice
+	if err := migrateAccountIDs(bot.DB.Users); err != nil {
+		t.Fatal(err)
+	}
+	alice, err := GetUserByTelegramID(111, *bot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	captured := AccountIDOf(alice)
+	// alice renames; someone else takes "alice".
+	alice.Telegram.Username = "alice_old"
+	if err := bot.DB.Users.Save(alice).Error; err != nil {
+		t.Fatal(err)
+	}
+	taker := &lnbits.User{Name: "333", ID: "lnb-3", Initialized: true, AnonID: "3", AnonIDSha256: "0xeve", UUID: "1xeve",
+		Telegram: &tb.User{ID: 333, FirstName: "Eve", Username: "alice"}, Wallet: &lnbits.Wallet{ID: "w3", Adminkey: "adm3"}}
+	if err := bot.DB.Users.Create(taker).Error; err != nil {
+		t.Fatal(err)
+	}
+	u, err := ApprovalRecipient(captured, "alice", *bot)
+	if err != nil || TelegramIDOf(u) != 111 {
+		t.Fatalf("captured account: %v %d", err, TelegramIDOf(u))
+	}
+	// A request saved before account IDs were captured resolves by name.
+	if u, err := ApprovalRecipient("", "alice", *bot); err != nil || TelegramIDOf(u) != 333 {
+		t.Fatalf("legacy request: %v", err)
+	}
+}
+
+// The sender of an approved send is the account captured at request time too.
+func TestApprovalSenderUsesCapturedAccount(t *testing.T) {
+	bot := p2pTestBot(t) // 111 alice
+	if err := migrateAccountIDs(bot.DB.Users); err != nil {
+		t.Fatal(err)
+	}
+	alice, err := GetUserByTelegramID(111, *bot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	captured := AccountIDOf(alice)
+	alice.Telegram.Username = "alice_old"
+	if err := bot.DB.Users.Save(alice).Error; err != nil {
+		t.Fatal(err)
+	}
+	taker := &lnbits.User{Name: "333", ID: "lnb-3", Initialized: true, AnonID: "3", AnonIDSha256: "0xeve", UUID: "1xeve",
+		Telegram: &tb.User{ID: 333, FirstName: "Eve", Username: "alice"}, Wallet: &lnbits.Wallet{ID: "w3", Adminkey: "adm3"}}
+	if err := bot.DB.Users.Create(taker).Error; err != nil {
+		t.Fatal(err)
+	}
+	if u, err := ApprovalSender(captured, "alice", *bot); err != nil || TelegramIDOf(u) != 111 {
+		t.Fatalf("captured sender: %v", err)
+	}
+	if _, err := ApprovalSender("", "", *bot); err == nil {
+		t.Fatal("blank sender found a user")
 	}
 }

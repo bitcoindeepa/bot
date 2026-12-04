@@ -193,6 +193,19 @@ option of Log In with Telegram, or send them to the bot with a Start link.
 
 Limits: 30 new wallets per minute across all users; banned users get `403`.
 
+### `POST /api/v1/wallet`
+Creates the wallet of an account that has no Telegram (a member who signed in
+another way), or returns the one it has. Only there when
+`api.p2p.app_wallets: true`; keep that off in production until the bot checks
+the CeyPass sign-in itself. Signed like every other call, with
+`X-BDB-User: <account ID>` and no body. Same answer as `/api/v1/init`, with
+`telegram_id: 0`, `username: ""`, `created`, and `201`/`200`.
+
+Such a wallet works everywhere else (name it by account ID), but the bot can't
+message its owner: no receipts, and collect requests are paid in the app.
+`400 invalid_account_id` if `X-BDB-User` isn't an account ID; `503
+wallet_unavailable` if LNbits fails.
+
 ### `GET /me`
 ```json
 {
@@ -311,5 +324,6 @@ api:
     max_memo_length: 280
     service_public_key: "<base64 Ed25519 P2P public key of the DCA backend>"   # required
     oidc_enabled: true    # accept Log In with Telegram ID tokens from the web app
+    app_wallets: false    # POST /api/v1/wallet: wallets without Telegram
     # oidc_client_id: "1234567890"   # bot ID the web app logs in with; default: this bot
 ```

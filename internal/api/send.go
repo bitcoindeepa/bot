@@ -136,7 +136,8 @@ func (s Service) Send(w http.ResponseWriter, r *http.Request) {
 	fromUsername := wallet.Username
 
 	// Validate request
-	if req.To == "" {
+	if strings.TrimPrefix(strings.TrimSpace(req.To), "@") == "" {
+		// "@" alone would otherwise look up the empty username.
 		RespondError(w, "Missing 'to' field")
 		return
 	}
@@ -254,7 +255,7 @@ func (s Service) Send(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Try to find recipient by Telegram username or ID
+	// Find the recipient by account ID, Telegram ID or username
 	var toUser *lnbits.User
 	if accountID, ok := telegram.ParseAccountID(toIdentifier); ok {
 		toUser, err = telegram.GetUserByAccountID(accountID, *s.Bot)
@@ -313,7 +314,7 @@ func (s Service) Send(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Send approval request using Telegram callback buttons (same as /send command)
-		err = telegram.CreateAPIApprovalRequest(s.Bot, fromUser, toIdentifier, req.Amount, req.Memo, pendingTx.ID, clientIP, pendingTx.ExpiryTime)
+		err = telegram.CreateAPIApprovalRequest(s.Bot, fromUser, toUser, toIdentifier, req.Amount, req.Memo, pendingTx.ID, clientIP, pendingTx.ExpiryTime)
 		if err != nil {
 			log.Errorf("[api/send] Failed to send approval request: %v", err)
 			abandonPendingTransaction(s.Bot, pendingTx)
@@ -340,8 +341,8 @@ func (s Service) Send(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Create transaction memo
-	fromUserStr := telegram.GetUserStr(fromUser.Telegram)
-	toUserStr := telegram.GetUserStr(toUser.Telegram)
+	fromUserStr := telegram.UserLabel(fromUser)
+	toUserStr := telegram.UserLabel(toUser)
 	transactionMemo := fmt.Sprintf("💸 API Send from %s to %s.", fromUserStr, toUserStr)
 	if req.Memo != "" {
 		transactionMemo += fmt.Sprintf(" Memo: %s", req.Memo)
@@ -370,13 +371,15 @@ func (s Service) Send(w http.ResponseWriter, r *http.Request) {
 		notificationMsg += fmt.Sprintf("\n✉️ Memo: %s", str.MarkdownEscape(req.Memo))
 	}
 
-	_, err = s.Bot.Telegram.Send(toUser.Telegram, notificationMsg)
-	if err != nil {
-		log.Warnf("[api/send] Could not send notification to recipient: %v", err)
+	// A wallet made in the app has no Telegram chat to notify.
+	if telegram.HasTelegram(toUser) {
+		if _, err = s.Bot.Telegram.Send(toUser.Telegram, notificationMsg); err != nil {
+			log.Warnf("[api/send] Could not send notification to recipient: %v", err)
+		}
 	}
 
 	// Send confirmation to sender (from user) - same format as /send command
-	toUserStrMd := telegram.GetUserStrMd(toUser.Telegram)
+	toUserStrMd := telegram.UserLabelMd(toUser)
 	senderConfirmationMsg := fmt.Sprintf("✅ Payment sent successfully!\n\n💸 Amount: %s\n👤 To: %s", thirdparty.FormatSatsWithLKR(req.Amount), toUserStrMd)
 	if req.Memo != "" {
 		senderConfirmationMsg += fmt.Sprintf("\n✉️ Memo: %s", str.MarkdownEscape(req.Memo))

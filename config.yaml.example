@@ -99,6 +99,10 @@ api:
     # request the "openid profile" scopes.
     oidc_enabled: false
     # oidc_client_id: ""  # bot ID the web app logs in with; empty = this bot
+    # POST /api/v1/wallet: wallets for accounts without Telegram (the web app's
+    # CeyPass sign-in). Keep false in production until the bot checks the
+    # CeyPass sign-in itself.
+    app_wallets: false
   # Analytics API - data export endpoints, authenticated with Ed25519
   # signatures (see docs/send-api-ed25519.md). Each consumer keeps its
   # private key; only the public key goes here.

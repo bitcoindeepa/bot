@@ -38,7 +38,8 @@ type TransactionAnalyticsResponse struct {
 
 // ExternalPaymentData represents external LNbits payment data
 type ExternalPaymentData struct {
-	UserID        int64  `json:"user_id"`
+	UserID        int64  `json:"user_id"`    // 0 for a wallet without Telegram
+	AccountID     string `json:"account_id"` // set for every wallet
 	Username      string `json:"username"`
 	CheckingID    string `json:"checking_id"`
 	Pending       bool   `json:"pending"`
@@ -61,6 +62,8 @@ type InternalTransactionData struct {
 	Time        string `json:"time"`
 	FromID      int64  `json:"from_id"`
 	ToID        int64  `json:"to_id"`
+	FromAccount string `json:"from_account_id,omitempty"`
+	ToAccount   string `json:"to_account_id,omitempty"`
 	FromUser    string `json:"from_user"`
 	ToUser      string `json:"to_user"`
 	Type        string `json:"type"`
@@ -210,7 +213,9 @@ func (s Service) GetTransactionAnalytics(w http.ResponseWriter, r *http.Request)
 		targetUsers = allUsers
 	}
 
-	uniqueUserMap := make(map[int64]bool)
+	// Keyed like per-user state (UserKey), so app wallets, which have no
+	// Telegram ID, each count once.
+	uniqueUserMap := make(map[string]bool)
 
 	// Fetch external payments from LNbits with configurable limit+offset
 	if includeExternal {
@@ -219,15 +224,16 @@ func (s Service) GetTransactionAnalytics(w http.ResponseWriter, r *http.Request)
 				break
 			}
 
-			if user.Wallet == nil {
+			// A wallet still being created (CreateAppWallet) has no keys yet
+			if !telegram.HasWallet(user) {
 				continue
 			}
 
-			uniqueUserMap[user.Telegram.ID] = true
+			uniqueUserMap[telegram.UserKey(user)] = true
 
 			payments, err := fetchPaymentsWithRateLimit(r.Context(), s, user, limit+offset)
 			if err != nil {
-				log.Errorf("[Analytics] Error fetching payments for user %d: %s", user.Telegram.ID, err.Error())
+				log.Errorf("[Analytics] Error fetching payments for user %d: %s", telegram.TelegramIDOf(user), err.Error())
 				continue
 			}
 
@@ -258,8 +264,9 @@ func (s Service) GetTransactionAnalytics(w http.ResponseWriter, r *http.Request)
 				}
 
 				externalPayment := ExternalPaymentData{
-					UserID:      user.Telegram.ID,
-					Username:    user.Telegram.Username,
+					UserID:      telegram.TelegramIDOf(user),
+					AccountID:   telegram.AccountIDOf(user),
+					Username:    telegram.TelegramUsernameOf(user),
 					CheckingID:  payment.CheckingID,
 					Pending:     payment.Pending,
 					Amount:      payment.Amount,
@@ -315,22 +322,24 @@ func (s Service) GetTransactionAnalytics(w http.ResponseWriter, r *http.Request)
 			log.Errorf("[Analytics] Error fetching internal transactions: %s", dbQuery.Error)
 		} else {
 			for _, tx := range internalTxs {
-				uniqueUserMap[tx.FromId] = true
-				uniqueUserMap[tx.ToId] = true
+				uniqueUserMap[telegram.RefKey(tx.FromId, tx.FromAccount)] = true
+				uniqueUserMap[telegram.RefKey(tx.ToId, tx.ToAccount)] = true
 
 				internalTx := InternalTransactionData{
-					ID:       tx.ID,
-					Time:     tx.Time.Format(time.RFC3339),
-					FromID:   tx.FromId,
-					ToID:     tx.ToId,
-					FromUser: tx.FromUser,
-					ToUser:   tx.ToUser,
-					Type:     tx.Type,
-					Amount:   tx.Amount,
-					ChatID:   tx.ChatID,
-					ChatName: tx.ChatName,
-					Memo:     tx.Memo,
-					Success:  tx.Success,
+					ID:          tx.ID,
+					Time:        tx.Time.Format(time.RFC3339),
+					FromID:      tx.FromId,
+					ToID:        tx.ToId,
+					FromAccount: tx.FromAccount,
+					ToAccount:   tx.ToAccount,
+					FromUser:    tx.FromUser,
+					ToUser:      tx.ToUser,
+					Type:        tx.Type,
+					Amount:      tx.Amount,
+					ChatID:      tx.ChatID,
+					ChatName:    tx.ChatName,
+					Memo:        tx.Memo,
+					Success:     tx.Success,
 				}
 
 				response.InternalTxs = append(response.InternalTxs, internalTx)
@@ -429,8 +438,9 @@ func (s Service) GetUserTransactionHistory(w http.ResponseWriter, r *http.Reques
 				}
 
 				externalPayment := ExternalPaymentData{
-					UserID:      user.Telegram.ID,
-					Username:    user.Telegram.Username,
+					UserID:      telegram.TelegramIDOf(user),
+					AccountID:   telegram.AccountIDOf(user),
+					Username:    telegram.TelegramUsernameOf(user),
 					CheckingID:  payment.CheckingID,
 					Pending:     payment.Pending,
 					Amount:      payment.Amount,
@@ -467,18 +477,20 @@ func (s Service) GetUserTransactionHistory(w http.ResponseWriter, r *http.Reques
 
 	for _, tx := range internalTxs {
 		internalTx := InternalTransactionData{
-			ID:       tx.ID,
-			Time:     tx.Time.Format(time.RFC3339),
-			FromID:   tx.FromId,
-			ToID:     tx.ToId,
-			FromUser: tx.FromUser,
-			ToUser:   tx.ToUser,
-			Type:     tx.Type,
-			Amount:   tx.Amount,
-			ChatID:   tx.ChatID,
-			ChatName: tx.ChatName,
-			Memo:     tx.Memo,
-			Success:  tx.Success,
+			ID:          tx.ID,
+			Time:        tx.Time.Format(time.RFC3339),
+			FromID:      tx.FromId,
+			ToID:        tx.ToId,
+			FromAccount: tx.FromAccount,
+			ToAccount:   tx.ToAccount,
+			FromUser:    tx.FromUser,
+			ToUser:      tx.ToUser,
+			Type:        tx.Type,
+			Amount:      tx.Amount,
+			ChatID:      tx.ChatID,
+			ChatName:    tx.ChatName,
+			Memo:        tx.Memo,
+			Success:     tx.Success,
 		}
 
 		response.InternalTxs = append(response.InternalTxs, internalTx)
@@ -524,7 +536,7 @@ func fetchPaymentsWithRateLimit(ctx context.Context, s Service, user *lnbits.Use
 		}
 
 		log.Warnf("[Analytics] LNbits rate limit hit for user %d, retrying in %s (attempt %d/%d)",
-			user.Telegram.ID, backoff, attempt+1, maxRetries)
+			telegram.TelegramIDOf(user), backoff, attempt+1, maxRetries)
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -532,7 +544,7 @@ func fetchPaymentsWithRateLimit(ctx context.Context, s Service, user *lnbits.Use
 		}
 		backoff *= 2
 	}
-	return nil, fmt.Errorf("exceeded max retries for user %d", user.Telegram.ID)
+	return nil, fmt.Errorf("exceeded max retries for user %d", telegram.TelegramIDOf(user))
 }
 
 // parseDate parses a date string and validates it falls within reasonable bounds.
