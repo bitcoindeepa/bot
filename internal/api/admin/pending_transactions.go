@@ -128,7 +128,7 @@ func (s Service) ListPendingTransactions(w http.ResponseWriter, r *http.Request)
 // executePendingTransaction executes an approved pending transaction
 func (s Service) executePendingTransaction(pendingTx *api.PendingTransaction) error {
 	// Load the users again to ensure they still exist and have wallets
-	fromUser, err := telegram.GetUserByTelegramUsername(pendingTx.FromUsername, *s.bot)
+	fromUser, err := telegram.ApprovalSender(pendingTx.FromAccountID, pendingTx.FromUsername, *s.bot)
 	if err != nil {
 		return fmt.Errorf("sender user %s no longer exists or has no wallet: %v", pendingTx.FromUsername, err)
 	}

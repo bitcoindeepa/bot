@@ -256,6 +256,16 @@ func ApprovalRecipient(accountID, identifier string, bot TipBot) (*lnbits.User, 
 	return ResolveRecipient(identifier, bot)
 }
 
+// ApprovalSender finds the sender of a send that waited for approval, like
+// ApprovalRecipient: by the account ID captured at request time, else (older
+// requests) by Telegram username.
+func ApprovalSender(accountID, username string, bot TipBot) (*lnbits.User, error) {
+	if accountID != "" {
+		return GetUserByAccountID(accountID, bot)
+	}
+	return GetUserByTelegramUsername(username, bot)
+}
+
 // ErrNoRecipient: the recipient was blank (or only "@").
 var ErrNoRecipient = errors.New("no recipient given")
 

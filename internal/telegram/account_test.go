@@ -183,3 +183,31 @@ func TestApprovalRecipientUsesCapturedAccount(t *testing.T) {
 		t.Fatalf("legacy request: %v", err)
 	}
 }
+
+// The sender of an approved send is the account captured at request time too.
+func TestApprovalSenderUsesCapturedAccount(t *testing.T) {
+	bot := p2pTestBot(t) // 111 alice
+	if err := migrateAccountIDs(bot.DB.Users); err != nil {
+		t.Fatal(err)
+	}
+	alice, err := GetUserByTelegramID(111, *bot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	captured := AccountIDOf(alice)
+	alice.Telegram.Username = "alice_old"
+	if err := bot.DB.Users.Save(alice).Error; err != nil {
+		t.Fatal(err)
+	}
+	taker := &lnbits.User{Name: "333", ID: "lnb-3", Initialized: true, AnonID: "3", AnonIDSha256: "0xeve", UUID: "1xeve",
+		Telegram: &tb.User{ID: 333, FirstName: "Eve", Username: "alice"}, Wallet: &lnbits.Wallet{ID: "w3", Adminkey: "adm3"}}
+	if err := bot.DB.Users.Create(taker).Error; err != nil {
+		t.Fatal(err)
+	}
+	if u, err := ApprovalSender(captured, "alice", *bot); err != nil || TelegramIDOf(u) != 111 {
+		t.Fatalf("captured sender: %v", err)
+	}
+	if _, err := ApprovalSender("", "", *bot); err == nil {
+		t.Fatal("blank sender found a user")
+	}
+}
