@@ -56,7 +56,9 @@ Send **exactly one** credential signed by Telegram, **unchanged**:
 
 ### Every other call: `X-BDB-User`
 
-- Header `X-BDB-User: <numeric telegram_id>`, and **no** Telegram credential.
+- Header `X-BDB-User: <numeric telegram_id>` or `X-BDB-User: <account_id>`
+  (lower case; see [dca-backend-integration.md §1.1](dca-backend-integration.md#11-account-ids)),
+  and **no** Telegram credential.
   A call that sends a credential instead gets `401`.
 - **Any user with a bot wallet** can be named. A user with no wallet gets
   `403 sender_not_found`: create it with `POST /api/v1/init`.
@@ -205,16 +207,17 @@ Limits: 30 new wallets per minute across all users; banned users get `403`.
 Find who you're sending to. Show `name` on the review screen. Users who
 haven't started the bot, or can't receive, all get `404 recipient_not_found`.
 ```json
-{ "to": "@bob" }            // or "bob" or "123456789"
+{ "to": "@bob" }            // or "bob", "123456789" or an account ID
 ```
 ```json
-{ "telegram_id": 222, "username": "bob", "name": "Bob Silva" }
+{ "telegram_id": 222, "account_id": "…", "username": "bob", "name": "Bob Silva" }
 ```
 
 ### `POST /send`
 ```json
 { "to_telegram_id": 222, "amount": 1000, "memo": "lunch", "idempotency_key": "0b9a…uuid" }
 ```
+Or `"to_account_id": "…"` instead of `to_telegram_id` (not both: `400 invalid_recipient`).
 Returns a [transfer](#transfer).
 
 ### `POST /invoice/decode`
@@ -282,7 +285,7 @@ same `payment_hash` as the transfer's row in `/api/v1/usertransactions`.
 | HTTP | `code` |
 |---|---|
 | 400 | `invalid_json`, `invalid_amount`, `amount_too_large`, `memo_too_long`, `invalid_idempotency_key`, `invalid_recipient`, `self_send`, `invalid_invoice`, `amountless_invoice`, `invoice_expired` |
-| 401 | `unauthorized`: on `/api/v1/init`, the Telegram login is missing, invalid, too old or sent twice (Mini App: reopen it; web app: log in again). On other calls, `X-BDB-User` is missing or not a number, or a Telegram credential was sent instead. |
+| 401 | `unauthorized`: on `/api/v1/init`, the Telegram login is missing, invalid, too old or sent twice (Mini App: reopen it; web app: log in again). On other calls, `X-BDB-User` is missing or neither a Telegram ID nor an account ID, or a Telegram credential was sent instead. |
 | 401 | `login_required`: `X-BDB-User` sent to `/api/v1/init`. |
 | 401 | `bad_service_signature`: the DCA backend's P2P signature is missing, wrong, expired or replayed. A server bug, not a user error. |
 | 403 | `forbidden` (caller's IP not in `api.p2p.allowed_networks`), `sender_not_found` (no wallet yet: call `POST /api/v1/init`), `sender_not_allowed` |

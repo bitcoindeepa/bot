@@ -12,7 +12,8 @@ import (
 
 // UserBalanceRequest represents the JSON request for the user balance API
 type UserBalanceRequest struct {
-	TelegramID int64 `json:"telegram_id"` // Telegram user ID
+	TelegramID int64  `json:"telegram_id"`          // Telegram user ID
+	AccountID  string `json:"account_id,omitempty"` // or the account ID instead
 }
 
 // PotBalance is one savings pot in the user balance response.
@@ -32,6 +33,7 @@ type PotBalance struct {
 type UserBalanceResponse struct {
 	Success             bool         `json:"success"`
 	TelegramID          int64        `json:"telegram_id"`
+	AccountID           string       `json:"account_id,omitempty"`
 	Balance             int64        `json:"balance"`               // Whole wallet in satoshis, pots included
 	BalanceLKR          string       `json:"balance_lkr,omitempty"` // LKR conversion
 	AvailableBalance    int64        `json:"available_balance"`     // Spendable sats (wallet minus pots and in-flight payments)
@@ -54,6 +56,16 @@ func (s Service) UserBalance(w http.ResponseWriter, r *http.Request) {
 		log.Errorf("[api/userbalance] Invalid JSON request: %v", err)
 		RespondError(w, "Invalid JSON request")
 		return
+	}
+
+	if req.AccountID != "" {
+		id, msg := s.telegramIDForAccount(req.TelegramID, req.AccountID)
+		if msg != "" {
+			log.Warnf("[api/userbalance] Account %q: %s", req.AccountID, msg)
+			writeBalanceFailure(w, req.TelegramID, msg)
+			return
+		}
+		req.TelegramID = id
 	}
 
 	// Validate request
@@ -107,6 +119,7 @@ func (s Service) UserBalance(w http.ResponseWriter, r *http.Request) {
 	response := UserBalanceResponse{
 		Success:             true,
 		TelegramID:          req.TelegramID,
+		AccountID:           accountIDOf(user),
 		Balance:             balance,
 		BalanceLKR:          balanceLKR,
 		AvailableBalance:    available,
@@ -161,4 +174,18 @@ func writeBalanceFailure(w http.ResponseWriter, telegramID int64, message string
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	json.NewEncoder(w).Encode(balanceFailure(telegramID, message))
+}
+
+// telegramIDForAccount is the Telegram ID of the wallet with accountID, for
+// the DCA wallet calls that name a user in the body. A request names the user
+// once: with telegram_id or with account_id. msg is the failure, or "".
+func (s Service) telegramIDForAccount(telegramID int64, accountID string) (id int64, msg string) {
+	if telegramID != 0 {
+		return 0, "Send telegram_id or account_id, not both"
+	}
+	u, err := telegram.GetUserByAccountID(accountID, *s.Bot)
+	if err != nil || u.Telegram == nil || u.Telegram.ID <= 0 {
+		return 0, "User not found or has no wallet"
+	}
+	return u.Telegram.ID, ""
 }
