@@ -73,8 +73,11 @@ func TestP2PServiceUserByAccountID(t *testing.T) {
 	if id, rec := call(telegram.TelegramAccountID(999)); id != 0 || rec.Code != http.StatusForbidden || errCode(rec) != "sender_not_found" {
 		t.Fatalf("unknown account ID: %d %d %s", id, rec.Code, errCode(rec))
 	}
-	if id, rec := call("not-a-user"); id != 0 || rec.Code != http.StatusUnauthorized {
-		t.Fatalf("bad X-BDB-User: %d %d", id, rec.Code)
+	// Only the exact form we look up, as CollectAuthMiddleware requires.
+	for _, bad := range []string{"not-a-user", strings.ToUpper(telegram.TelegramAccountID(111)), "0111", " 111"} {
+		if id, rec := call(bad); id != 0 || rec.Code != http.StatusUnauthorized {
+			t.Fatalf("bad X-BDB-User %q: %d %d", bad, id, rec.Code)
+		}
 	}
 }
 

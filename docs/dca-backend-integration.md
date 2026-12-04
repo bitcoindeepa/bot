@@ -48,7 +48,7 @@ const accountId = uuidv5(String(telegramId), "484eb627-3584-4d97-af4a-5f90609c1f
 // 111 → "5e687c9e-1a1f-5f4c-8f72-a92e9e6e07db"
 ```
 
-Send it in lower case, in the `8-4-4-4-12` form. The namespace never changes.
+Send it in lower case, in the `8-4-4-4-12` form (`X-BDB-User` in any other form gets `401`). The namespace never changes.
 
 ### 1.2 The two keys
 

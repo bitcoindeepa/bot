@@ -1,6 +1,7 @@
 package telegram
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -54,11 +55,22 @@ func GetUserByAccountID(accountID string, bot TipBot) (*lnbits.User, error) {
 	if !ok {
 		return nil, fmt.Errorf("invalid account ID")
 	}
-	user := &lnbits.User{}
-	tx := bot.DB.Users.Where("account_id = ?", id).First(user)
+	// Two rows can share an account ID only if old data has two rows for one
+	// Telegram user (then the unique index couldn't be built). Never pick one
+	// of them: refuse, so money can't move on the wrong row.
+	var users []lnbits.User
+	tx := bot.DB.Users.Where("account_id = ?", id).Limit(2).Find(&users)
 	if tx.Error != nil {
 		return nil, tx.Error
 	}
+	if len(users) == 0 {
+		return nil, gorm.ErrRecordNotFound
+	}
+	if len(users) > 1 {
+		log.Errorf("[GetUserByAccountID] Account %s matches more than one user; refusing", id)
+		return nil, ErrAmbiguousAccountID
+	}
+	user := &users[0]
 	if user.Wallet == nil {
 		return nil, fmt.Errorf("account %s has no wallet", id)
 	}
@@ -122,7 +134,33 @@ func migrateAccountIDs(db *gorm.DB) error {
 	err = db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS " + accountIDIndex + " ON users(account_id) WHERE account_id IS NOT NULL AND account_id <> ''").Error
 	if err != nil {
 		log.Errorf("[migrateAccountIDs] Could not create a unique index on account_id (duplicate users?): %v", err)
+		logDuplicateAccountIDs(db)
 		return db.Exec("CREATE INDEX IF NOT EXISTS " + accountIDIndex + "_plain ON users(account_id)").Error
 	}
 	return nil
+}
+
+// ErrAmbiguousAccountID: more than one user has this account ID.
+var ErrAmbiguousAccountID = errors.New("account ID matches more than one user")
+
+// logDuplicateAccountIDs names the account IDs held by more than one row,
+// which GetUserByAccountID refuses until someone merges or removes them.
+func logDuplicateAccountIDs(db *gorm.DB) {
+	type dup struct {
+		AccountID string
+		N         int64
+	}
+	var dups []dup
+	err := db.Model(&lnbits.User{}).
+		Select("account_id, COUNT(*) AS n").
+		Where("account_id IS NOT NULL AND account_id <> ''").
+		Group("account_id").Having("COUNT(*) > 1").
+		Scan(&dups).Error
+	if err != nil {
+		log.Errorf("[migrateAccountIDs] Could not list duplicate account IDs: %v", err)
+		return
+	}
+	for _, d := range dups {
+		log.Errorf("[migrateAccountIDs] Account %s is on %d users; lookups by it are refused until that is fixed", d.AccountID, d.N)
+	}
 }
