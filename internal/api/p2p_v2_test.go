@@ -48,7 +48,15 @@ func TestP2PServiceUserAuth(t *testing.T) {
 	// call runs r as a normal P2P call (login=false) or as /api/v1/init (login=true).
 	call := func(r *http.Request, normal bool) (int64, *httptest.ResponseRecorder) {
 		rec := httptest.NewRecorder()
-		u, ok := p.p2pVerifyCaller(rec, r, !normal)
+		if normal {
+			ref, ok := p.p2pVerifyService(rec, r)
+			if !ok {
+				return 0, rec
+			}
+			id, _ := strconv.ParseInt(ref, 10, 64)
+			return id, rec
+		}
+		u, ok := p.p2pVerifyLogin(rec, r)
 		if !ok {
 			return 0, rec
 		}

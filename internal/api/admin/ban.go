@@ -62,15 +62,13 @@ func (s Service) BanUser(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
+// getUserByTelegramId finds the user to ban or unban by a positive Telegram ID
+// or an account ID (a wallet without Telegram has only that). "0" is refused:
+// every wallet without Telegram has telegram_id 0.
 func (s Service) getUserByTelegramId(r *http.Request) (*lnbits.User, error) {
-	user := &lnbits.User{}
 	v := mux.Vars(r)
 	if v["id"] == "" {
 		return nil, fmt.Errorf("invalid id")
 	}
-	tx := s.bot.DB.Users.Where("telegram_id = ? COLLATE NOCASE", v["id"]).First(user)
-	if tx.Error != nil {
-		return nil, tx.Error
-	}
-	return user, nil
+	return telegram.GetUserByRef(v["id"], *s.bot)
 }

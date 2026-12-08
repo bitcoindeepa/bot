@@ -23,6 +23,11 @@ func (bot *TipBot) anyTextHandler(ctx intercept.Context) (intercept.Context, err
 
 	// check if user is in Database, if not, initialize wallet
 	user := LoadUser(ctx)
+	if user == nil {
+		// a handler registered without loadUserInterceptor
+		log.Errorf("[anyTextHandler] no user loaded for %q", m.Text)
+		return ctx, errors.Create(errors.InvalidTypeError)
+	}
 	if user.Wallet == nil || !user.Initialized {
 		return bot.startHandler(ctx)
 	}

@@ -69,6 +69,8 @@ func p2pWriteErr(w http.ResponseWriter, err error) {
 	switch pe.Code {
 	case "wallet_unavailable":
 		status = http.StatusServiceUnavailable
+	case "invalid_account_id":
+		status = http.StatusBadRequest
 	case "sender_not_found", "sender_not_allowed":
 		status = http.StatusForbidden
 	case "recipient_not_found":
@@ -130,6 +132,14 @@ type P2PService struct {
 	pollRate *rateLimiter // transfer status
 	// newWallets limits wallets created through /api/v1/init, for all users together.
 	newWallets *rateLimiter
+	// newAppWallets limits wallets created through POST /api/v1/wallet, for
+	// all accounts together. Its own bucket, so a burst of app sign-ups can't
+	// stop Telegram users from getting a wallet, and the reverse.
+	newAppWallets *rateLimiter
+	// creating serializes wallet creation per Telegram ID or account ID, so
+	// repeated calls for one member wait for the first and find its wallet
+	// instead of each taking a slot from the shared budget.
+	creating *keyedLock
 }
 
 // p2pPollsPerMinute caps GET /transfers/{id} per sender: one poll every 2 s.
@@ -143,6 +153,9 @@ func NewP2PService(bot *telegram.TipBot) *P2PService {
 		readRate:   newRateLimiter(cfg.RateLimitPerMinute*3, time.Minute),
 		pollRate:   newRateLimiter(p2pPollsPerMinute, time.Minute),
 		newWallets: newRateLimiter(p2pNewWalletsPerMinute, time.Minute),
+
+		newAppWallets: newRateLimiter(p2pNewWalletsPerMinute, time.Minute),
+		creating:      newKeyedLock(),
 	}
 }
 
@@ -152,11 +165,11 @@ func NewP2PService(bot *telegram.TipBot) *P2PService {
 // here.
 func (p *P2PService) Auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		tg, ok := p.p2pVerifyCaller(w, r, false)
+		ref, ok := p.p2pVerifyService(w, r)
 		if !ok {
 			return
 		}
-		sender, err := p.Bot.P2PSender(tg.ID)
+		sender, err := p.Bot.P2PSenderRef(ref)
 		if err != nil {
 			p2pWriteErr(w, err)
 			return
@@ -172,7 +185,7 @@ type p2pTelegramCtxKey struct{}
 // the user does not need a wallet yet.
 func (p *P2PService) AuthNewUser(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		tg, ok := p.p2pVerifyCaller(w, r, true)
+		tg, ok := p.p2pVerifyLogin(w, r)
 		if !ok {
 			return
 		}
@@ -180,21 +193,28 @@ func (p *P2PService) AuthNewUser(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// p2pVerifyCaller checks the IP allowlist and the DCA backend's service
-// signature, then identifies the user: from the Telegram credential on
-// /api/v1/init (login), or from X-BDB-User everywhere else.
-func (p *P2PService) p2pVerifyCaller(w http.ResponseWriter, r *http.Request, login bool) (*tb.User, bool) {
+// p2pVerifyService checks a call that names its user with X-BDB-User and
+// returns that user as sent (a Telegram ID or an account ID).
+func (p *P2PService) p2pVerifyService(w http.ResponseWriter, r *http.Request) (string, bool) {
+	if !p.p2pVerifyServiceSig(w, r) {
+		return "", false
+	}
+	return p2pServiceUser(w, r)
+}
+
+// p2pVerifyServiceSig checks the caller's IP and the service signature. On
+// failure it answers and returns false.
+func (p *P2PService) p2pVerifyServiceSig(w http.ResponseWriter, r *http.Request) bool {
 	cfg := internal.Configuration.API.P2P
-	now := time.Now()
 	if len(cfg.AllowedNets) > 0 {
 		ip := netutil.ClientIP(r, internal.Configuration.Bot.TrustedProxyNets)
 		if !netutil.Contains(cfg.AllowedNets, ip) {
 			log.Warnf("[api/p2p] Access denied for IP %v (not in api.p2p.allowed_networks)", ip)
 			p2pFail(w, http.StatusForbidden, "forbidden", "Access denied.")
-			return nil, false
+			return false
 		}
 	}
-	if err := verifyP2PServiceSig(w, r, cfg.ServiceKey, now); err != nil {
+	if err := verifyP2PServiceSig(w, r, cfg.ServiceKey, time.Now()); err != nil {
 		log.Warnf("[api/p2p] Rejected service signature from %s: %v", getClientIP(r), err)
 		switch {
 		case errors.Is(err, errP2PBodyTooLarge):
@@ -204,37 +224,53 @@ func (p *P2PService) p2pVerifyCaller(w http.ResponseWriter, r *http.Request, log
 		default:
 			p2pFail(w, http.StatusUnauthorized, "bad_service_signature", "Request could not be verified.")
 		}
-		return nil, false
+		return false
 	}
-	if !login {
-		return p.p2pServiceUser(w, r)
+	return true
+}
+
+// p2pVerifyLogin checks a /api/v1/init call: the service signature over the
+// Telegram login, which the bot then checks with Telegram.
+func (p *P2PService) p2pVerifyLogin(w http.ResponseWriter, r *http.Request) (*tb.User, bool) {
+	if !p.p2pVerifyServiceSig(w, r) {
+		return nil, false
 	}
 	if len(r.Header.Values(UserHeader)) > 0 {
 		p2pFail(w, http.StatusUnauthorized, "login_required", "Log in needs the Telegram login, not X-BDB-User.")
 		return nil, false
 	}
-	return p2pIdentifyUser(w, r, cfg, time.Duration(cfg.InitDataMaxAge)*time.Second, now)
+	cfg := internal.Configuration.API.P2P
+	return p2pIdentifyUser(w, r, cfg, time.Duration(cfg.InitDataMaxAge)*time.Second, time.Now())
 }
 
-// p2pServiceUser identifies the user from X-BDB-User. The service signature
-// (already checked) covers the header, so only the DCA backend can name a
-// user.
-func (p *P2PService) p2pServiceUser(w http.ResponseWriter, r *http.Request) (*tb.User, bool) {
+// p2pServiceUser returns the user named in X-BDB-User, as sent: a numeric
+// Telegram ID or an account ID. The service signature (checked first) covers
+// the header, so only the DCA backend can name a user.
+func p2pServiceUser(w http.ResponseWriter, r *http.Request) (string, bool) {
 	if r.Header.Get(InitDataHeader) != "" || r.Header.Get(IDTokenHeader) != "" {
 		p2pFail(w, http.StatusUnauthorized, "unauthorized", "Send the Telegram login only to /api/v1/init; use X-BDB-User here.")
-		return nil, false
+		return "", false
 	}
 	raw := r.Header.Get(UserHeader)
 	if raw == "" {
 		p2pFail(w, http.StatusUnauthorized, "unauthorized", "X-BDB-User is required.")
-		return nil, false
+		return "", false
+	}
+	// One rule for every endpoint (CollectAuthMiddleware too): the header is
+	// signed, so it must be the exact form we look up.
+	if !validUserRef(raw) {
+		p2pFail(w, http.StatusUnauthorized, "unauthorized", "X-BDB-User must be a numeric Telegram user ID or a lower-case account ID.")
+		return "", false
+	}
+	if accountID, ok := telegram.ParseAccountID(raw); ok {
+		return accountID, true
 	}
 	id, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil || id <= 0 {
-		p2pFail(w, http.StatusUnauthorized, "unauthorized", "X-BDB-User must be a numeric Telegram user ID.")
-		return nil, false
+		p2pFail(w, http.StatusUnauthorized, "unauthorized", "X-BDB-User must be a numeric Telegram user ID or an account ID.")
+		return "", false
 	}
-	return &tb.User{ID: id}, true
+	return strconv.FormatInt(id, 10), true
 }
 
 // p2pIdentify returns the Telegram user a request is for, from exactly one
@@ -282,7 +318,7 @@ func p2pIdentifyUser(w http.ResponseWriter, r *http.Request, cfg internal.APIP2P
 }
 
 func (p *P2PService) limited(w http.ResponseWriter, l *rateLimiter, sender *lnbits.User) bool {
-	if l.allow(strconv.FormatInt(sender.Telegram.ID, 10), time.Now()) {
+	if l.allow(telegram.UserKey(sender), time.Now()) {
 		return false
 	}
 	p2pFail(w, http.StatusTooManyRequests, "rate_limited", "Too many requests. Wait a minute and try again.")
@@ -302,11 +338,26 @@ func decodeBody(w http.ResponseWriter, r *http.Request, v interface{}) bool {
 // RecipientResponse is what the Mini App shows on its review screen.
 type RecipientResponse struct {
 	TelegramID int64  `json:"telegram_id"`
+	AccountID  string `json:"account_id,omitempty"`
 	Username   string `json:"username,omitempty"`
 	Name       string `json:"name"`
 }
 
-// Resolve: POST /api/v1/p2p/resolve {"to": "@name" | "123456"}
+// recipient describes a bot user. accountID may be "" for a Telegram user
+// stored before account IDs; it is then worked out from the Telegram ID.
+func recipient(telegramID int64, accountID, username, name string) RecipientResponse {
+	if accountID == "" && telegramID > 0 {
+		accountID = telegram.TelegramAccountID(telegramID)
+	}
+	return RecipientResponse{TelegramID: telegramID, AccountID: accountID, Username: username, Name: name}
+}
+
+// recipientOf describes u.
+func recipientOf(u *lnbits.User) RecipientResponse {
+	return recipient(telegram.TelegramIDOf(u), telegram.AccountIDOf(u), telegram.TelegramUsernameOf(u), telegram.DisplayName(u.Telegram))
+}
+
+// Resolve: POST /api/v1/p2p/resolve {"to": "@name" | "123456" | account ID}
 func (p *P2PService) Resolve(w http.ResponseWriter, r *http.Request) {
 	sender := p2pSender(r)
 	if p.limited(w, p.readRate, sender) {
@@ -323,11 +374,11 @@ func (p *P2PService) Resolve(w http.ResponseWriter, r *http.Request) {
 		p2pWriteErr(w, err)
 		return
 	}
-	if u.Telegram.ID == sender.Telegram.ID {
+	if telegram.UserKey(u) == telegram.UserKey(sender) {
 		p2pFail(w, http.StatusBadRequest, "self_send", "You can't send to yourself.")
 		return
 	}
-	p2pWriteJSON(w, http.StatusOK, RecipientResponse{TelegramID: u.Telegram.ID, Username: u.Telegram.Username, Name: telegram.DisplayName(u.Telegram)})
+	p2pWriteJSON(w, http.StatusOK, recipientOf(u))
 }
 
 // TransferResponse describes a transfer to the Mini App.
@@ -353,7 +404,8 @@ func toTransferResponse(t *telegram.P2PTransfer) TransferResponse {
 		Fee: t.Fee, Memo: t.Memo, PaymentHash: t.PaymentHash, Description: t.Description, Error: t.Error, CreatedAt: t.CreatedAt,
 	}
 	if t.Kind == telegram.P2PKindInternal {
-		resp.To = &RecipientResponse{TelegramID: t.ToTelegramID, Username: t.ToUsername, Name: t.ToName}
+		to := recipient(t.ToTelegramID, t.ToAccount(), t.ToUsername, t.ToName)
+		resp.To = &to
 		// The hash of the invoice the internal send paid: the same payment_hash
 		// its row has in /api/v1/usertransactions, so a caller (the DCA backend
 		// for a sale's collect) can find that row exactly.
@@ -376,7 +428,7 @@ func statusCode(t *telegram.P2PTransfer) int {
 	return http.StatusOK
 }
 
-// Send: POST /api/v1/p2p/send {"to_telegram_id", "amount", "memo", "idempotency_key"}
+// Send: POST /api/v1/p2p/send {"to_telegram_id" | "to_account_id", "amount", "memo", "idempotency_key"}
 func (p *P2PService) Send(w http.ResponseWriter, r *http.Request) {
 	sender := p2pSender(r)
 	if p.limited(w, p.payRate, sender) {
@@ -384,6 +436,7 @@ func (p *P2PService) Send(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		ToTelegramID   int64  `json:"to_telegram_id"`
+		ToAccountID    string `json:"to_account_id"`
 		Amount         int64  `json:"amount"`
 		Memo           string `json:"memo"`
 		IdempotencyKey string `json:"idempotency_key"`
@@ -391,7 +444,23 @@ func (p *P2PService) Send(w http.ResponseWriter, r *http.Request) {
 	if !decodeBody(w, r, &req) {
 		return
 	}
-	t, _, err := p.Bot.P2PStartSend(sender, req.ToTelegramID, req.Amount, req.Memo, req.IdempotencyKey)
+	toRef := strconv.FormatInt(req.ToTelegramID, 10)
+	if req.ToAccountID != "" {
+		if req.ToTelegramID != 0 {
+			p2pFail(w, http.StatusBadRequest, "invalid_recipient", "Send to_telegram_id or to_account_id, not both.")
+			return
+		}
+		accountID, ok := telegram.ParseAccountID(req.ToAccountID)
+		if !ok {
+			p2pFail(w, http.StatusBadRequest, "invalid_recipient", "to_account_id must be an account ID.")
+			return
+		}
+		toRef = accountID
+	} else if req.ToTelegramID <= 0 {
+		p2pFail(w, http.StatusBadRequest, "invalid_recipient", "Send to_telegram_id or to_account_id.")
+		return
+	}
+	t, _, err := p.Bot.P2PStartSend(sender, toRef, req.Amount, req.Memo, req.IdempotencyKey)
 	if err != nil && t == nil {
 		p2pWriteErr(w, err)
 		return
@@ -472,7 +541,7 @@ func (p *P2PService) Transfer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	t, err := p.Bot.P2PGet(mux.Vars(r)["id"])
-	if err != nil || t.FromTelegramID != sender.Telegram.ID {
+	if err != nil || t.FromKey() != telegram.UserKey(sender) {
 		p2pFail(w, http.StatusNotFound, "not_found", "Transfer not found.")
 		return
 	}
@@ -495,14 +564,15 @@ func (p *P2PService) meBody(sender *lnbits.User) (map[string]interface{}, error)
 	if err != nil {
 		return nil, err
 	}
-	used, _ := p.Bot.P2PDailyUsed(sender.Telegram.ID)
+	used, _ := p.Bot.P2PDailyUsed(sender)
 	cfg := internal.Configuration.API.P2P
 	remaining := cfg.DailyLimit - used
 	if remaining < 0 {
 		remaining = 0
 	}
 	return map[string]interface{}{
-		"telegram_id": sender.Telegram.ID, "username": sender.Telegram.Username, "name": telegram.DisplayName(sender.Telegram),
+		"telegram_id": telegram.TelegramIDOf(sender), "account_id": telegram.AccountIDOf(sender),
+		"username": telegram.TelegramUsernameOf(sender), "name": telegram.DisplayName(sender.Telegram),
 		"balance": balance, "balance_lkr": thirdparty.FormatSatsWithLKR(balance),
 		"limits": map[string]int64{
 			"max_amount": cfg.MaxAmount, "daily_limit": cfg.DailyLimit, "daily_used": used,
@@ -511,8 +581,9 @@ func (p *P2PService) meBody(sender *lnbits.User) (map[string]interface{}, error)
 	}, nil
 }
 
-// p2pNewWalletsPerMinute caps wallets created through /api/v1/init across all users,
-// so a leaked service key can't mass-create lnbits accounts.
+// p2pNewWalletsPerMinute caps new wallets per minute across all users, once
+// for /api/v1/init and once for POST /api/v1/wallet, so a leaked service key
+// can't mass-create lnbits accounts.
 const p2pNewWalletsPerMinute = 30
 
 // Init: POST /api/v1/init {"referral_code"?}. Creates the user's wallet
@@ -534,6 +605,8 @@ func (p *P2PService) Init(w http.ResponseWriter, r *http.Request) {
 	if r.ContentLength != 0 && !decodeBody(w, r, &req) {
 		return
 	}
+	unlock := p.creating.lock("tg:" + strconv.FormatInt(tg.ID, 10))
+	defer unlock()
 	if _, err := p.Bot.P2PSender(tg.ID); err != nil && !p.newWallets.allow("all", time.Now()) {
 		p2pFail(w, http.StatusTooManyRequests, "rate_limited", "Too many new wallets right now. Try again in a minute.")
 		return
@@ -545,12 +618,57 @@ func (p *P2PService) Init(w http.ResponseWriter, r *http.Request) {
 	}
 	body, err := p.meBody(u)
 	if err != nil {
-		body = map[string]interface{}{"telegram_id": u.Telegram.ID, "username": u.Telegram.Username, "name": telegram.DisplayName(u.Telegram)}
+		body = map[string]interface{}{"telegram_id": u.Telegram.ID, "account_id": telegram.AccountIDOf(u), "username": u.Telegram.Username, "name": telegram.DisplayName(u.Telegram)}
 	}
 	body["created"] = created
 	status := http.StatusOK
 	if created {
 		body["can_message"] = canMessage
+		status = http.StatusCreated
+	}
+	p2pWriteJSON(w, status, body)
+}
+
+// CreateWallet: POST /api/v1/wallet, with X-BDB-User set to an account ID.
+// Creates the wallet of a member who signed in without Telegram, or returns
+// the one the account already has. Answers like /me, with "created"; 201 for
+// a new wallet. Only when api.p2p.app_wallets is on.
+func (p *P2PService) CreateWallet(w http.ResponseWriter, r *http.Request) {
+	ref, ok := p.p2pVerifyService(w, r)
+	if !ok {
+		return
+	}
+	accountID, ok := telegram.ParseAccountID(ref)
+	if !ok {
+		p2pFail(w, http.StatusBadRequest, "invalid_account_id", "X-BDB-User must be the account ID.")
+		return
+	}
+	if !p.readRate.allow("wallet:"+accountID, time.Now()) {
+		p2pFail(w, http.StatusTooManyRequests, "rate_limited", "Too many requests. Wait a minute and try again.")
+		return
+	}
+	unlock := p.creating.lock("acct:" + accountID)
+	defer unlock()
+	if _, err := telegram.GetUserByAccountID(accountID, *p.Bot); err != nil && !p.newAppWallets.allow("all", time.Now()) {
+		p2pFail(w, http.StatusTooManyRequests, "rate_limited", "Too many new wallets right now. Try again in a minute.")
+		return
+	}
+	u, created, err := p.Bot.CreateAppWallet(accountID)
+	if err != nil {
+		p2pWriteErr(w, err)
+		return
+	}
+	if why := telegram.P2PEligible(u); why != "" {
+		p2pFail(w, http.StatusForbidden, "sender_not_allowed", "This account "+why+".")
+		return
+	}
+	body, err := p.meBody(u)
+	if err != nil {
+		body = map[string]interface{}{"telegram_id": telegram.TelegramIDOf(u), "account_id": telegram.AccountIDOf(u)}
+	}
+	body["created"] = created
+	status := http.StatusOK
+	if created {
 		status = http.StatusCreated
 	}
 	p2pWriteJSON(w, status, body)

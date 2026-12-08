@@ -17,9 +17,10 @@ const maxHistoryWindow = 1000
 
 // UserTransactionsRequest represents the JSON request for the user transactions API
 type UserTransactionsRequest struct {
-	TelegramID int64 `json:"telegram_id"` // Telegram user ID
-	Limit      int   `json:"limit"`       // Optional: max transactions to return (default 100, max 250)
-	Offset     int   `json:"offset"`      // Optional: number of transactions to skip for pagination
+	TelegramID int64  `json:"telegram_id"`          // Telegram user ID
+	AccountID  string `json:"account_id,omitempty"` // or the account ID instead
+	Limit      int    `json:"limit"`                // Optional: max transactions to return (default 100, max 250)
+	Offset     int    `json:"offset"`               // Optional: number of transactions to skip for pagination
 }
 
 // UserTransactionData is one entry in a user's history: an internal transfer
@@ -30,8 +31,10 @@ type UserTransactionData struct {
 	ID          uint   `json:"id"` // internal row ID; 0 for Lightning payments
 	Time        string `json:"time"`
 	Direction   string `json:"direction"` // "incoming" or "outgoing" relative to the queried user
-	FromID      int64  `json:"from_id"`
+	FromID      int64  `json:"from_id"`   // Telegram ID; 0 for a wallet without Telegram
 	ToID        int64  `json:"to_id"`
+	FromAccount string `json:"from_account"` // account ID; "" when unknown
+	ToAccount   string `json:"to_account"`
 	FromUser    string `json:"from_user"`
 	ToUser      string `json:"to_user"`
 	Type        string `json:"type"`
@@ -48,6 +51,7 @@ type UserTransactionData struct {
 type UserTransactionsResponse struct {
 	Success      bool                  `json:"success"`
 	TelegramID   int64                 `json:"telegram_id"`
+	AccountID    string                `json:"account_id,omitempty"`
 	Count        int                   `json:"count"`
 	Limit        int                   `json:"limit"`
 	Offset       int                   `json:"offset"`
@@ -68,7 +72,7 @@ func (s Service) UserTransactions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Validate request
-	if req.TelegramID <= 0 {
+	if req.AccountID == "" && req.TelegramID <= 0 {
 		RespondError(w, "Invalid Telegram ID")
 		return
 	}
@@ -98,9 +102,9 @@ func (s Service) UserTransactions(w http.ResponseWriter, r *http.Request) {
 	window := offset + limit
 
 	// Confirm the user exists so we can distinguish "unknown user" from "no transactions"
-	user, err := telegram.GetUserByTelegramID(req.TelegramID, *s.Bot)
-	if err != nil {
-		log.Warnf("[api/usertransactions] User not found for Telegram ID %d: %v", req.TelegramID, err)
+	user, msg := s.lookupUser(req.TelegramID, req.AccountID)
+	if msg != "" {
+		log.Warnf("[api/usertransactions] User %d / %q: %s", req.TelegramID, req.AccountID, msg)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		json.NewEncoder(w).Encode(UserTransactionsResponse{
@@ -110,17 +114,24 @@ func (s Service) UserTransactions(w http.ResponseWriter, r *http.Request) {
 			Limit:        limit,
 			Offset:       offset,
 			Transactions: []UserTransactionData{},
-			Message:      "User not found or has no wallet",
+			Message:      msg,
 		})
 		return
 	}
+	req.TelegramID = telegram.TelegramIDOf(user) // 0 for a wallet without Telegram
+	accountID := telegram.AccountIDOf(user)
 
 	// Fetch internal transactions where the user is either sender or recipient.
 	// Both sources are read from the newest entry up to offset+limit, merged
 	// by time, and then the page is cut out.
+	// A Telegram wallet's rows are found by Telegram ID (rows from before
+	// account IDs have none); a wallet without Telegram's by account ID.
 	var internalTxs []telegram.Transaction
-	dbTx := s.Bot.DB.Transactions.
-		Where("from_id = ? OR to_id = ?", req.TelegramID, req.TelegramID).
+	query := s.Bot.DB.Transactions.Where("from_id = ? OR to_id = ?", req.TelegramID, req.TelegramID)
+	if req.TelegramID <= 0 {
+		query = s.Bot.DB.Transactions.Where("from_account = ? OR to_account = ?", accountID, accountID)
+	}
+	dbTx := query.
 		Order("time desc").
 		Limit(window).
 		Find(&internalTxs)
@@ -136,11 +147,11 @@ func (s Service) UserTransactions(w http.ResponseWriter, r *http.Request) {
 	}
 	entries := make([]entry, 0, len(internalTxs))
 	for _, tx := range internalTxs {
-		entries = append(entries, entry{tx.Time, internalEntry(req.TelegramID, tx)})
+		entries = append(entries, entry{tx.Time, internalEntry(req.TelegramID, accountID, tx)})
 	}
 
 	for _, p := range s.lightningPayments(user, window) {
-		entries = append(entries, entry{time.Unix(int64(p.Time), 0).UTC(), lightningEntry(req.TelegramID, p, s.lnurlComment(p))})
+		entries = append(entries, entry{time.Unix(int64(p.Time), 0).UTC(), lightningEntry(req.TelegramID, accountID, p, s.lnurlComment(p))})
 	}
 
 	sort.SliceStable(entries, func(i, j int) bool { return entries[i].at.After(entries[j].at) })
@@ -156,6 +167,7 @@ func (s Service) UserTransactions(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(UserTransactionsResponse{
 		Success:      true,
 		TelegramID:   req.TelegramID,
+		AccountID:    accountID,
 		Count:        len(transactions),
 		Limit:        limit,
 		Offset:       offset,
@@ -174,7 +186,7 @@ func (s Service) lightningPayments(user *lnbits.User, n int) lnbits.Payments {
 	}
 	payments, err := s.Bot.Client.PaymentsWithOptions(*user.Wallet, n, 0)
 	if err != nil {
-		log.Warnf("[api/usertransactions] LNbits payments for user %d: %v", user.Telegram.ID, err)
+		log.Warnf("[api/usertransactions] LNbits payments for user %s: %v", telegram.UserKey(user), err)
 		return nil
 	}
 	hashes := make([]string, 0, len(payments))
@@ -189,7 +201,7 @@ func (s Service) lightningPayments(user *lnbits.User, n int) lnbits.Payments {
 		if err := s.Bot.DB.Transactions.Model(&telegram.Transaction{}).
 			Where("invoice_payment_hash IN ?", hashes).
 			Pluck("invoice_payment_hash", &found).Error; err != nil {
-			log.Warnf("[api/usertransactions] Matching internal transfers for user %d: %v", user.Telegram.ID, err)
+			log.Warnf("[api/usertransactions] Matching internal transfers for user %s: %v", telegram.UserKey(user), err)
 			return nil
 		}
 		for _, h := range found {
@@ -206,9 +218,20 @@ func (s Service) lightningPayments(user *lnbits.User, n int) lnbits.Payments {
 }
 
 // internalEntry turns an internal transfer into a history entry.
-func internalEntry(telegramID int64, tx telegram.Transaction) UserTransactionData {
+// historyAccount is a history row's account ID: stored, or worked out from
+// the Telegram ID for rows made before account IDs.
+func historyAccount(telegramID int64, accountID string) string {
+	if accountID == "" && telegramID > 0 {
+		return telegram.TelegramAccountID(telegramID)
+	}
+	return accountID
+}
+
+// internalEntry is a history row as seen by the user with this Telegram ID
+// (0 for a wallet without Telegram) and account ID.
+func internalEntry(telegramID int64, accountID string, tx telegram.Transaction) UserTransactionData {
 	direction := "incoming"
-	if tx.FromId == telegramID {
+	if (telegramID > 0 && tx.FromId == telegramID) || (telegramID <= 0 && tx.FromAccount == accountID) {
 		direction = "outgoing"
 	}
 	status := "failed"
@@ -221,6 +244,8 @@ func internalEntry(telegramID int64, tx telegram.Transaction) UserTransactionDat
 		Direction:   direction,
 		FromID:      tx.FromId,
 		ToID:        tx.ToId,
+		FromAccount: historyAccount(tx.FromId, tx.FromAccount),
+		ToAccount:   historyAccount(tx.ToId, tx.ToAccount),
 		FromUser:    tx.FromUser,
 		ToUser:      tx.ToUser,
 		Type:        tx.Type,
@@ -251,11 +276,13 @@ func (s Service) lnurlComment(p lnbits.Payment) string {
 // outgoing) into a history entry. comment is used as the memo when LNbits
 // has none. Only the fields below are copied: never the webhook (it holds
 // the webhook secret), wallet_id, checking_id or any wallet key.
-func lightningEntry(telegramID int64, p lnbits.Payment, comment string) UserTransactionData {
+func lightningEntry(telegramID int64, accountID string, p lnbits.Payment, comment string) UserTransactionData {
 	amount, fee := p.Amount/1000, p.Fee/1000
 	direction, from, to := "incoming", int64(0), telegramID
+	fromAccount, toAccount := "", accountID
 	if p.Amount < 0 {
 		amount, direction, from, to = -amount, "outgoing", telegramID, 0
+		fromAccount, toAccount = accountID, ""
 	}
 	if fee < 0 {
 		fee = -fee
@@ -276,6 +303,8 @@ func lightningEntry(telegramID int64, p lnbits.Payment, comment string) UserTran
 		Direction:   direction,
 		FromID:      from,
 		ToID:        to,
+		FromAccount: fromAccount,
+		ToAccount:   toAccount,
 		Type:        "lightning",
 		Amount:      amount,
 		AmountLKR:   getLKRValue(amount),

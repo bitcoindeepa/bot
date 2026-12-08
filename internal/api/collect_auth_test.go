@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/LightningTipBot/LightningTipBot/internal/telegram"
 )
 
 // collectReq builds POST /api/v1/collect signed with the collect signed text
@@ -29,12 +31,11 @@ func collectReq(user, body string, sign func(ts, nonce string) string) *http.Req
 	return r
 }
 
-func serveCollectAuth(r *http.Request) (int, string, int64) {
-	var wallet string
-	var payer int64
+func serveCollectAuth(r *http.Request) (int, string, string) {
+	var wallet, payer string
 	next := func(w http.ResponseWriter, r *http.Request) {
 		wallet, _ = r.Context().Value("authenticated_wallet").(string)
-		payer, _ = r.Context().Value(collectPayerKey{}).(int64)
+		payer, _ = r.Context().Value(collectPayerKey{}).(string)
 		w.WriteHeader(http.StatusOK)
 	}
 	rec := httptest.NewRecorder()
@@ -46,8 +47,13 @@ func TestCollectAuthMiddleware(t *testing.T) {
 	withTestWallets(t)
 	body := `{"amount":5000,"external_id":"order-812"}`
 
-	if code, wallet, payer := serveCollectAuth(collectReq("111", body, nil)); code != http.StatusOK || wallet != "testwallet" || payer != 111 {
-		t.Fatalf("valid: %d %q %d", code, wallet, payer)
+	if code, wallet, payer := serveCollectAuth(collectReq("111", body, nil)); code != http.StatusOK || wallet != "testwallet" || payer != "111" {
+		t.Fatalf("valid: %d %q %q", code, wallet, payer)
+	}
+	// The payer can be named by account ID too, in lower case.
+	account := telegram.TelegramAccountID(111)
+	if code, _, payer := serveCollectAuth(collectReq(account, body, nil)); code != http.StatusOK || payer != account {
+		t.Fatalf("account ID payer: %d %q", code, payer)
 	}
 
 	// The payer is signed: changing X-BDB-User breaks the signature.
@@ -68,7 +74,7 @@ func TestCollectAuthMiddleware(t *testing.T) {
 	if code, _, _ := serveCollectAuth(r); code != http.StatusUnauthorized {
 		t.Fatalf("repeated payer: %d", code)
 	}
-	for _, bad := range []string{"abc", "0", "-5", "0111", "+111"} {
+	for _, bad := range []string{"abc", "0", "-5", "0111", "+111", strings.ToUpper(account), "{" + account + "}"} {
 		if code, _, _ := serveCollectAuth(collectReq(bad, body, nil)); code != http.StatusUnauthorized {
 			t.Fatalf("payer %q: %d", bad, code)
 		}

@@ -107,6 +107,11 @@ func (c *Client) CreateUserWithInitialWallet(userName, walletName, adminId strin
 	return
 }
 
+// RenameWallet sets a wallet's name (see renameWallet).
+func (c *Client) RenameWallet(w Wallet, name string) error {
+	return c.renameWallet(w, name)
+}
+
 // renameWallet sets a wallet's name. It authenticates with the wallet's own
 // admin key rather than the ACL token, so it stays outside that token's scope.
 func (c *Client) renameWallet(w Wallet, name string) error {

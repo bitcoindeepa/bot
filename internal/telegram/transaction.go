@@ -17,8 +17,10 @@ type Transaction struct {
 	Bot          *TipBot        `gorm:"-"`
 	From         *lnbits.User   `json:"from" gorm:"-"`
 	To           *lnbits.User   `json:"to" gorm:"-"`
-	FromId       int64          `json:"from_id" `
+	FromId       int64          `json:"from_id" ` // Telegram ID; 0 for a wallet without Telegram
 	ToId         int64          `json:"to_id" `
+	FromAccount  string         `json:"from_account" gorm:"index"` // account ID
+	ToAccount    string         `json:"to_account" gorm:"index"`
 	FromUser     string         `json:"from_user"`
 	ToUser       string         `json:"to_user"`
 	Type         string         `json:"type"`
@@ -54,17 +56,19 @@ func TransactionType(transactionType string) TransactionOption {
 
 func NewTransaction(bot *TipBot, from *lnbits.User, to *lnbits.User, amount int64, opts ...TransactionOption) *Transaction {
 	t := &Transaction{
-		Bot:      bot,
-		From:     from,
-		To:       to,
-		FromUser: GetUserStr(from.Telegram),
-		ToUser:   GetUserStr(to.Telegram),
-		FromId:   from.Telegram.ID,
-		ToId:     to.Telegram.ID,
-		Amount:   amount,
-		Memo:     "Powered by @BitcoinDeepaBot",
-		Time:     time.Now(),
-		Success:  false,
+		Bot:         bot,
+		From:        from,
+		To:          to,
+		FromUser:    UserLabel(from),
+		ToUser:      UserLabel(to),
+		FromId:      TelegramIDOf(from),
+		ToId:        TelegramIDOf(to),
+		FromAccount: AccountIDOf(from),
+		ToAccount:   AccountIDOf(to),
+		Amount:      amount,
+		Memo:        "Powered by @BitcoinDeepaBot",
+		Time:        time.Now(),
+		Success:     false,
 	}
 	for _, opt := range opts {
 		opt(t)
@@ -90,8 +94,8 @@ func (t *Transaction) Send() (success bool, err error) {
 }
 
 func (t *Transaction) SendTransaction(bot *TipBot, from *lnbits.User, to *lnbits.User, amount int64, memo string) (bool, error) {
-	fromUserStr := GetUserStr(from.Telegram)
-	toUserStr := GetUserStr(to.Telegram)
+	fromUserStr := UserLabel(from)
+	toUserStr := UserLabel(to)
 
 	t.FromWallet = from.Wallet.ID
 	t.FromLNbitsID = from.ID

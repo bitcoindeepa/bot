@@ -46,14 +46,35 @@ type CollectRequest struct {
 	Status          string    `json:"status"`
 	WalletID        string    `json:"wallet_id"`
 	ToTelegramID    int64     `json:"to_telegram_id"` // the collector's bot user
+	ToAccountID     string    `json:"to_account_id,omitempty"`
 	ToUsername      string    `json:"to_username,omitempty"`
 	ToName          string    `json:"to_name,omitempty"`
-	PayerTelegramID int64     `json:"payer_telegram_id"`
+	PayerTelegramID int64     `json:"payer_telegram_id"` // 0 for a wallet without Telegram
+	PayerAccountID  string    `json:"payer_account_id,omitempty"`
+	PayerUserKey    string    `json:"payer_user_key,omitempty"` // UserKey of the payer when created
+	ToUserKey       string    `json:"to_user_key,omitempty"`    // UserKey of the collector when created
 	PayerUsername   string    `json:"payer_username,omitempty"`
 	Amount          int64     `json:"amount"`
 	Memo            string    `json:"memo,omitempty"`
 	ExternalID      string    `json:"external_id"`
 	ExpiresAt       time.Time `json:"expires_at"`
+}
+
+// PayerKey is the payer's UserKey.
+func (c *CollectRequest) PayerKey() string {
+	if c.PayerUserKey != "" {
+		return c.PayerUserKey
+	}
+	return refKey(c.PayerTelegramID, c.PayerAccountID)
+}
+
+// PayerAccount is the payer's account ID: stored, or worked out from the
+// Telegram ID for requests made before account IDs.
+func (c *CollectRequest) PayerAccount() string {
+	if c.PayerAccountID != "" || c.PayerTelegramID <= 0 {
+		return c.PayerAccountID
+	}
+	return TelegramAccountID(c.PayerTelegramID)
 }
 
 // TransferID is the ID of the transfer an approval creates. It is fixed, so
@@ -88,13 +109,14 @@ func (bot *TipBot) CollectCreate(walletID string, collector, payer *lnbits.User,
 	if why := p2pEligible(collector); why != "" {
 		return nil, false, p2pErr("collector_not_allowed", "The collecting wallet %s.", why)
 	}
-	if payer.Telegram.ID == collector.Telegram.ID {
+	if UserKey(payer) == UserKey(collector) {
 		return nil, false, p2pErr("self_collect", "A wallet can't collect from itself.")
 	}
 	c := &CollectRequest{
 		Base: storage.New(storage.ID(newCollectID())), Status: CollectPending, WalletID: walletID,
-		ToTelegramID: collector.Telegram.ID, ToUsername: collector.Telegram.Username, ToName: DisplayName(collector.Telegram),
-		PayerTelegramID: payer.Telegram.ID, PayerUsername: payer.Telegram.Username,
+		ToTelegramID: TelegramIDOf(collector), ToAccountID: AccountIDOf(collector), ToUsername: TelegramUsernameOf(collector), ToName: DisplayName(collector.Telegram),
+		PayerTelegramID: TelegramIDOf(payer), PayerAccountID: AccountIDOf(payer), PayerUsername: TelegramUsernameOf(payer),
+		PayerUserKey: UserKey(payer), ToUserKey: UserKey(collector),
 		Amount: amount, Memo: memo, ExternalID: externalID, ExpiresAt: time.Now().Add(CollectExpiry),
 	}
 	id, created, err := bot.Bunt.GetOrSet(fmt.Sprintf("collect-ext:%s:%s", walletID, externalID), c.ID, p2pIdempotencyTTL)
@@ -106,13 +128,13 @@ func (bot *TipBot) CollectCreate(walletID string, collector, payer *lnbits.User,
 		if err != nil {
 			return nil, false, p2pErr("in_progress", "This request is still being created. Retry in a moment.")
 		}
-		if prev.PayerTelegramID != c.PayerTelegramID || prev.Amount != c.Amount || prev.Memo != c.Memo {
+		if prev.PayerKey() != c.PayerKey() || prev.Amount != c.Amount || prev.Memo != c.Memo {
 			return nil, false, p2pErr("idempotency_conflict", "This external_id was already used for a different request.")
 		}
 		return prev, false, nil
 	}
 	extKey := fmt.Sprintf("collect-ext:%s:%s", walletID, externalID)
-	hour := fmt.Sprintf("collect-rate:%s:%d:%s", walletID, payer.Telegram.ID, time.Now().UTC().Format("2006010215"))
+	hour := fmt.Sprintf("collect-rate:%s:%s:%s", walletID, UserKey(payer), time.Now().UTC().Format("2006010215"))
 	if ok, _, err := bot.Bunt.AddWithinLimit(hour, 1, collectPerHour, 2*time.Hour); err != nil || !ok {
 		bot.Bunt.DeleteIfValue(extKey, c.ID)
 		return nil, false, p2pErr("rate_limited", "Too many requests to this user. Try again later.")
@@ -121,7 +143,7 @@ func (bot *TipBot) CollectCreate(walletID string, collector, payer *lnbits.User,
 		bot.Bunt.DeleteIfValue(extKey, c.ID)
 		return nil, false, err
 	}
-	log.Infof("[collect] %s asks %d for %d sat (%s)", walletID, payer.Telegram.ID, amount, c.ID)
+	log.Infof("[collect] %s asks %s for %d sat (%s)", walletID, UserKey(payer), amount, c.ID)
 	return c, true, nil
 }
 
@@ -183,7 +205,7 @@ func (bot *TipBot) CollectTransfer(c *CollectRequest) (*P2PTransfer, error) {
 // created is true only for the caller that won the decision; only that
 // caller runs the transfer. A repeat gets the existing transfer.
 func (bot *TipBot) collectApprove(c *CollectRequest, payer *lnbits.User) (t *P2PTransfer, created bool, err error) {
-	if payer.Telegram.ID != c.PayerTelegramID {
+	if UserKey(payer) != c.PayerKey() {
 		return nil, false, p2pErr("not_found", "Request not found.")
 	}
 	if c.Status == CollectPending && time.Now().After(c.ExpiresAt) {
@@ -204,7 +226,7 @@ func (bot *TipBot) collectApprove(c *CollectRequest, payer *lnbits.User) (t *P2P
 	}
 	t = &P2PTransfer{
 		Base: storage.New(storage.ID(c.TransferID())), Kind: P2PKindInternal, Status: P2PProcessing,
-		FromTelegramID: payer.Telegram.ID, ToTelegramID: c.ToTelegramID, ToUsername: c.ToUsername, ToName: c.ToName,
+		FromTelegramID: TelegramIDOf(payer), FromAccountID: AccountIDOf(payer), FromUserKey: UserKey(payer), ToUserKey: c.ToUserKey, ToTelegramID: c.ToTelegramID, ToAccountID: c.ToAccountID, ToUsername: c.ToUsername, ToName: c.ToName,
 		Amount: c.Amount, Memo: c.Memo, IdempotencyKey: "collect:" + c.ID, CollectID: c.ID,
 	}
 	if err := bot.p2pSave(t); err != nil {
@@ -218,7 +240,7 @@ func (bot *TipBot) collectApprove(c *CollectRequest, payer *lnbits.User) (t *P2P
 // paid (the bot stopped) is paid by the retry.
 func (bot *TipBot) CollectCharge(id string, payer *lnbits.User) (*P2PTransfer, error) {
 	c, err := bot.CollectGet(id)
-	if err != nil || c.PayerTelegramID != payer.Telegram.ID {
+	if err != nil || c.PayerKey() != UserKey(payer) {
 		return nil, p2pErr("not_found", "Request not found.")
 	}
 	t, created, err := bot.collectApprove(c, payer)

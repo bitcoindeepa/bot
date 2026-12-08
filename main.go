@@ -176,6 +176,11 @@ func startApiServer(bot *telegram.TipBot) {
 		s.AppendRoute(`/api/v1/p2p/invoice/pay`, p2p.Auth(p2p.PayInvoice), http.MethodPost)
 		s.AppendRoute(`/api/v1/p2p/transfers/{id}`, p2p.Auth(p2p.Transfer), http.MethodGet)
 		s.AppendRoute(`/api/v1/p2p/collect/{id}`, p2p.Auth(p2p.MiniAppCollect), http.MethodGet)
+		if internal.Configuration.API.P2P.AppWallets {
+			// Wallets for accounts without Telegram (CeyPass sign-in).
+			s.AppendRoute(`/api/v1/wallet`, p2p.CreateWallet, http.MethodPost)
+			log.Warnf("App wallets are on: POST /api/v1/wallet creates wallets without Telegram")
+		}
 		log.Infof("P2P API endpoints registered at /api/v1/p2p/*")
 	}
 	// Start serving only after every middleware and route is added.

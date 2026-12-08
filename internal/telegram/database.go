@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"runtime/debug"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/LightningTipBot/LightningTipBot/internal/database"
@@ -137,6 +138,11 @@ func ColumnMigrationTasks(db *gorm.DB) error {
 		err = database.MigrateUUIDSha265Hash(db)
 	}
 
+	// account_id (2026-12): set for every Telegram wallet that has none yet
+	if err == nil {
+		err = migrateAccountIDs(db)
+	}
+
 	// todo -- add more database field migrations here in the future
 	return err
 }
@@ -204,6 +210,11 @@ func AutoMigration() *Databases {
 
 func GetUserByTelegramUsername(toUserStrWithoutAt string, bot TipBot) (*lnbits.User, error) {
 	toUserDb := &lnbits.User{}
+	// An empty username would match every wallet without one (app wallets,
+	// Telegram users who never set one): never look it up.
+	if strings.TrimSpace(toUserStrWithoutAt) == "" {
+		return nil, fmt.Errorf("[GetUserByTelegramUsername] empty username")
+	}
 	// return error if username is too long
 	if len(toUserStrWithoutAt) > 100 {
 		return nil, fmt.Errorf("[GetUserByTelegramUsername] Telegram username is too long: %s..", toUserStrWithoutAt[:100])
@@ -362,6 +373,10 @@ func UpdateUserRecord(user *lnbits.User, bot TipBot) error {
 		user.UUID = str.UUIDSha256(user)
 		log.Errorf("[UpdateUserRecord] UUID empty! Setting to: %s", user.UUID)
 	}
+
+	// A user saved from an object loaded before it had an account ID keeps
+	// the same ID the migration gives it.
+	setAccountID(user)
 
 	tx := bot.DB.Users.Save(user)
 	if tx.Error != nil {

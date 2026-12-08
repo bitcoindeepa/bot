@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/LightningTipBot/LightningTipBot/internal/satdress"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/imroc/req"
 	tb "gopkg.in/lightningtipbot/telebot.v3"
+	"gorm.io/gorm"
 )
 
 type Client struct {
@@ -43,8 +45,15 @@ type User struct {
 	AnonID       string       `json:"anon_id"`
 	AnonIDSha256 string       `json:"anon_id_sha256"`
 	UUID         string       `json:"uuid"`
+	AccountID    string       `json:"account_id"` // shared with the DCA backend; see telegram.TelegramAccountID
 	Banned       bool         `json:"banned"`
 	Settings     *Settings    `json:"settings" gorm:"foreignKey:id"`
+
+	// LimitsKey keys the wallet's limits, idempotency, reservations and rate
+	// counters. Set once (BeforeSave) and never recomputed, so it doesn't
+	// change when Telegram is attached to an app wallet. Not state_key: that
+	// column is the chat state.
+	LimitsKey string `json:"limits_key" gorm:"index"`
 }
 
 type Settings struct {
@@ -220,6 +229,21 @@ type Payments []Payment
 type Invoice struct {
 	PaymentHash    string `json:"payment_hash"`
 	PaymentRequest string `json:"payment_request"`
+}
+
+// BeforeSave fills LimitsKey the first time a user is written: the decimal
+// Telegram ID for a Telegram wallet (as keys were before account IDs), the
+// account ID otherwise. A key that is already set is never changed.
+func (u *User) BeforeSave(tx *gorm.DB) error {
+	if u.LimitsKey != "" {
+		return nil
+	}
+	if u.Telegram != nil && u.Telegram.ID > 0 {
+		u.LimitsKey = strconv.FormatInt(u.Telegram.ID, 10)
+	} else if u.AccountID != "" {
+		u.LimitsKey = u.AccountID
+	}
+	return nil
 }
 
 // from fiatjaf/lnurl-go

@@ -12,7 +12,8 @@ import (
 
 // UserBalanceRequest represents the JSON request for the user balance API
 type UserBalanceRequest struct {
-	TelegramID int64 `json:"telegram_id"` // Telegram user ID
+	TelegramID int64  `json:"telegram_id"`          // Telegram user ID
+	AccountID  string `json:"account_id,omitempty"` // or the account ID instead
 }
 
 // PotBalance is one savings pot in the user balance response.
@@ -32,6 +33,7 @@ type PotBalance struct {
 type UserBalanceResponse struct {
 	Success             bool         `json:"success"`
 	TelegramID          int64        `json:"telegram_id"`
+	AccountID           string       `json:"account_id,omitempty"`
 	Balance             int64        `json:"balance"`               // Whole wallet in satoshis, pots included
 	BalanceLKR          string       `json:"balance_lkr,omitempty"` // LKR conversion
 	AvailableBalance    int64        `json:"available_balance"`     // Spendable sats (wallet minus pots and in-flight payments)
@@ -57,18 +59,19 @@ func (s Service) UserBalance(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Validate request
-	if req.TelegramID <= 0 {
+	if req.AccountID == "" && req.TelegramID <= 0 {
 		RespondError(w, "Invalid Telegram ID")
 		return
 	}
 
-	// Get user by Telegram ID
-	user, err := telegram.GetUserByTelegramID(req.TelegramID, *s.Bot)
-	if err != nil {
-		log.Errorf("[api/userbalance] Failed to get user by Telegram ID %d: %v", req.TelegramID, err)
-		writeBalanceFailure(w, req.TelegramID, "User not found or has no wallet")
+	// Get the user by Telegram ID or account ID
+	user, msg := s.lookupUser(req.TelegramID, req.AccountID)
+	if msg != "" {
+		log.Warnf("[api/userbalance] User %d / %q: %s", req.TelegramID, req.AccountID, msg)
+		writeBalanceFailure(w, req.TelegramID, msg)
 		return
 	}
+	req.TelegramID = telegram.TelegramIDOf(user) // 0 for a wallet without Telegram
 
 	// Get user balance
 	balance, err := s.Bot.GetUserBalance(user)
@@ -90,7 +93,7 @@ func (s Service) UserBalance(w http.ResponseWriter, r *http.Request) {
 	// available_balance is what ReserveBalance would let a send use now. The
 	// wallet and the pots are separate reads, so a pot move in between can make
 	// one answer off by that amount; fine for a display figure.
-	reserved := telegram.ReservedBalance(req.TelegramID)
+	reserved := telegram.ReservedBalance(user)
 	available, potTotal, potList := balanceBreakdown(balance, pots, reserved)
 
 	// Convert to LKR if possible
@@ -107,6 +110,7 @@ func (s Service) UserBalance(w http.ResponseWriter, r *http.Request) {
 	response := UserBalanceResponse{
 		Success:             true,
 		TelegramID:          req.TelegramID,
+		AccountID:           telegram.AccountIDOf(user),
 		Balance:             balance,
 		BalanceLKR:          balanceLKR,
 		AvailableBalance:    available,
@@ -161,4 +165,22 @@ func writeBalanceFailure(w http.ResponseWriter, telegramID int64, message string
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	json.NewEncoder(w).Encode(balanceFailure(telegramID, message))
+}
+
+// lookupUser finds the user a DCA wallet call names in its body: with
+// telegram_id or with account_id, not both. msg is the failure, or "".
+func (s Service) lookupUser(telegramID int64, accountID string) (u *lnbits.User, msg string) {
+	var err error
+	switch {
+	case accountID != "" && telegramID != 0:
+		return nil, "Send telegram_id or account_id, not both"
+	case accountID != "":
+		u, err = telegram.GetUserByAccountID(accountID, *s.Bot)
+	default:
+		u, err = telegram.GetUserByTelegramID(telegramID, *s.Bot)
+	}
+	if err != nil {
+		return nil, "User not found or has no wallet"
+	}
+	return u, ""
 }
