@@ -132,6 +132,14 @@ type P2PService struct {
 	pollRate *rateLimiter // transfer status
 	// newWallets limits wallets created through /api/v1/init, for all users together.
 	newWallets *rateLimiter
+	// newAppWallets limits wallets created through POST /api/v1/wallet, for
+	// all accounts together. Its own bucket, so a burst of app sign-ups can't
+	// stop Telegram users from getting a wallet, and the reverse.
+	newAppWallets *rateLimiter
+	// creating serializes wallet creation per Telegram ID or account ID, so
+	// repeated calls for one member wait for the first and find its wallet
+	// instead of each taking a slot from the shared budget.
+	creating *keyedLock
 }
 
 // p2pPollsPerMinute caps GET /transfers/{id} per sender: one poll every 2 s.
@@ -145,6 +153,9 @@ func NewP2PService(bot *telegram.TipBot) *P2PService {
 		readRate:   newRateLimiter(cfg.RateLimitPerMinute*3, time.Minute),
 		pollRate:   newRateLimiter(p2pPollsPerMinute, time.Minute),
 		newWallets: newRateLimiter(p2pNewWalletsPerMinute, time.Minute),
+
+		newAppWallets: newRateLimiter(p2pNewWalletsPerMinute, time.Minute),
+		creating:      newKeyedLock(),
 	}
 }
 
@@ -570,8 +581,9 @@ func (p *P2PService) meBody(sender *lnbits.User) (map[string]interface{}, error)
 	}, nil
 }
 
-// p2pNewWalletsPerMinute caps wallets created through /api/v1/init across all users,
-// so a leaked service key can't mass-create lnbits accounts.
+// p2pNewWalletsPerMinute caps new wallets per minute across all users, once
+// for /api/v1/init and once for POST /api/v1/wallet, so a leaked service key
+// can't mass-create lnbits accounts.
 const p2pNewWalletsPerMinute = 30
 
 // Init: POST /api/v1/init {"referral_code"?}. Creates the user's wallet
@@ -593,6 +605,8 @@ func (p *P2PService) Init(w http.ResponseWriter, r *http.Request) {
 	if r.ContentLength != 0 && !decodeBody(w, r, &req) {
 		return
 	}
+	unlock := p.creating.lock("tg:" + strconv.FormatInt(tg.ID, 10))
+	defer unlock()
 	if _, err := p.Bot.P2PSender(tg.ID); err != nil && !p.newWallets.allow("all", time.Now()) {
 		p2pFail(w, http.StatusTooManyRequests, "rate_limited", "Too many new wallets right now. Try again in a minute.")
 		return
@@ -633,7 +647,9 @@ func (p *P2PService) CreateWallet(w http.ResponseWriter, r *http.Request) {
 		p2pFail(w, http.StatusTooManyRequests, "rate_limited", "Too many requests. Wait a minute and try again.")
 		return
 	}
-	if _, err := telegram.GetUserByAccountID(accountID, *p.Bot); err != nil && !p.newWallets.allow("all", time.Now()) {
+	unlock := p.creating.lock("acct:" + accountID)
+	defer unlock()
+	if _, err := telegram.GetUserByAccountID(accountID, *p.Bot); err != nil && !p.newAppWallets.allow("all", time.Now()) {
 		p2pFail(w, http.StatusTooManyRequests, "rate_limited", "Too many new wallets right now. Try again in a minute.")
 		return
 	}
