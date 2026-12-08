@@ -42,15 +42,15 @@ func testLNbitsPayment(amountMsat int64) lnbits.Payment {
 }
 
 func TestUserTransactionEntriesAreUniform(t *testing.T) {
-	internalE := internalEntry(111, telegram.Transaction{ID: 7, FromId: 222, ToId: 111, Type: "p2p_send", Amount: 1000, Success: false})
-	lightningE := lightningEntry(111, testLNbitsPayment(-5000), "")
+	internalE := internalEntry(111, "", telegram.Transaction{ID: 7, FromId: 222, ToId: 111, Type: "p2p_send", Amount: 1000, Success: false})
+	lightningE := lightningEntry(111, "", testLNbitsPayment(-5000), "")
 
 	ik, _ := entryKeys(t, internalE)
 	lk, _ := entryKeys(t, lightningE)
 	if !reflect.DeepEqual(ik, lk) {
 		t.Fatalf("key sets differ:\ninternal  %v\nlightning %v", ik, lk)
 	}
-	want := []string{"amount", "amount_lkr", "direction", "fee", "from_id", "from_user", "id", "memo", "payment_hash", "status", "success", "time", "to_id", "to_user", "type"}
+	want := []string{"amount", "amount_lkr", "direction", "fee", "from_account", "from_id", "from_user", "id", "memo", "payment_hash", "status", "success", "time", "to_account", "to_id", "to_user", "type"}
 	if !reflect.DeepEqual(ik, want) {
 		t.Fatalf("keys %v, want %v", ik, want)
 	}
@@ -66,17 +66,17 @@ func TestUserTransactionEntriesAreUniform(t *testing.T) {
 func TestLightningEntryStatus(t *testing.T) {
 	p := testLNbitsPayment(1000)
 	p.Pending = true
-	if e := lightningEntry(1, p, ""); e.Status != "pending" || e.Success {
+	if e := lightningEntry(1, "", p, ""); e.Status != "pending" || e.Success {
 		t.Errorf("pending: %+v", e)
 	}
 	p.Pending, p.Status = false, "failed"
-	if e := lightningEntry(1, p, ""); e.Status != "failed" || e.Success {
+	if e := lightningEntry(1, "", p, ""); e.Status != "failed" || e.Success {
 		t.Errorf("failed: %+v", e)
 	}
 }
 
 func TestLightningEntryNoSecrets(t *testing.T) {
-	for _, e := range []UserTransactionData{lightningEntry(1, testLNbitsPayment(1000), ""), lightningEntry(1, testLNbitsPayment(-1000), "")} {
+	for _, e := range []UserTransactionData{lightningEntry(1, "", testLNbitsPayment(1000), ""), lightningEntry(1, "", testLNbitsPayment(-1000), "")} {
 		_, out := entryKeys(t, e)
 		lower := strings.ToLower(out)
 		for _, bad := range []string{"webhook", "adminkey", "inkey", "?s=", "secret", "wallet-xyz", "chk-1"} {
@@ -100,19 +100,19 @@ func TestLightningEntryUsesStoredComment(t *testing.T) {
 
 	p := testLNbitsPayment(21000)
 	p.Memo = ""
-	if e := lightningEntry(1, p, s.lnurlComment(p)); e.Memo != "thanks for the coffee" {
+	if e := lightningEntry(1, "", p, s.lnurlComment(p)); e.Memo != "thanks for the coffee" {
 		t.Fatalf("memo %q, want the stored comment", e.Memo)
 	}
 
 	// An LNbits memo wins over the comment.
 	p.Memo = "Pay to alice"
-	if e := lightningEntry(1, p, s.lnurlComment(p)); e.Memo != "Pay to alice" {
+	if e := lightningEntry(1, "", p, s.lnurlComment(p)); e.Memo != "Pay to alice" {
 		t.Fatalf("memo %q, want the LNbits memo", e.Memo)
 	}
 
 	// No record: empty memo.
 	p.Memo, p.PaymentHash = "", "cd34"
-	if e := lightningEntry(1, p, s.lnurlComment(p)); e.Memo != "" {
+	if e := lightningEntry(1, "", p, s.lnurlComment(p)); e.Memo != "" {
 		t.Fatalf("memo %q, want empty", e.Memo)
 	}
 }

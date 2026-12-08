@@ -97,10 +97,10 @@ func TestP2PDailyKeyIsUTCDay(t *testing.T) {
 	colombo := time.FixedZone("LK", 5*3600+1800)
 	late := time.Date(2026, 11, 19, 23, 30, 0, 0, colombo) // 18:00 UTC same day
 	early := time.Date(2026, 11, 20, 4, 0, 0, 0, colombo)  // 22:30 UTC on the 19th
-	if p2pDailyKey(7, late) != p2pDailyKey(7, early) {
+	if p2pDailyKey("7", late) != p2pDailyKey("7", early) {
 		t.Fatal("same UTC day produced different keys")
 	}
-	if p2pDailyKey(7, late) == p2pDailyKey(8, late) {
+	if p2pDailyKey("7", late) == p2pDailyKey("8", late) {
 		t.Fatal("different senders share a key")
 	}
 }
