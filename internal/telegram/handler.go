@@ -589,6 +589,7 @@ func (bot TipBot) getHandler() []InterceptionWrapper {
 					bot.requirePrivateChatInterceptor,
 					bot.localizerInterceptor,
 					bot.logMessageInterceptor,
+					bot.loadUserInterceptor, // the handler calls anyTextHandler, which needs the user
 				},
 			},
 		},
@@ -600,6 +601,7 @@ func (bot TipBot) getHandler() []InterceptionWrapper {
 					bot.requirePrivateChatInterceptor,
 					bot.localizerInterceptor,
 					bot.logMessageInterceptor,
+					bot.loadUserInterceptor, // the handler calls anyTextHandler, which needs the user
 				},
 			},
 		},
