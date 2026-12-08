@@ -96,7 +96,7 @@ const accountIDIndex = "idx_users_account_id"
 // then indexes the column. It runs on every start; once all rows have an ID
 // it only runs the one query.
 func migrateAccountIDs(db *gorm.DB) error {
-	if !db.Migrator().HasColumn(&lnbits.User{}, "account_id") {
+	if !db.Migrator().HasColumn(&lnbits.User{}, "account_id") || !db.Migrator().HasColumn(&lnbits.User{}, "limits_key") {
 		if err := db.AutoMigrate(&lnbits.User{}); err != nil {
 			return err
 		}
@@ -128,6 +128,14 @@ func migrateAccountIDs(db *gorm.DB) error {
 		if err != nil {
 			return err
 		}
+	}
+	// limits_key: set once, never recomputed (see UserKey). Rows from before
+	// it get today's key, so their existing counters still match.
+	if err := db.Exec("UPDATE users SET limits_key = CAST(telegram_id AS TEXT) WHERE (limits_key IS NULL OR limits_key = '') AND telegram_id > 0").Error; err != nil {
+		return err
+	}
+	if err := db.Exec("UPDATE users SET limits_key = account_id WHERE (limits_key IS NULL OR limits_key = '') AND account_id IS NOT NULL AND account_id <> ''").Error; err != nil {
+		return err
 	}
 	// Unique, but only over rows that have one. If old data has two rows for
 	// one Telegram user the unique index can't be built: fall back to a plain
@@ -179,10 +187,15 @@ func AccountIDOf(u *lnbits.User) string {
 }
 
 // UserKey is the key for per-user state (limits, idempotency, rate limits,
-// reservations): the decimal Telegram ID for a Telegram wallet, so keys made
-// before account IDs still match, and the account ID otherwise. The two forms
-// can't collide.
+// reservations): the wallet's stored LimitsKey. It is set when the wallet is
+// first saved (the decimal Telegram ID for a Telegram wallet, the account ID
+// for an app wallet) and never recomputed, so attaching Telegram to an app
+// wallet keeps its daily usage and idempotency. The computed form is only a
+// fallback for a record not yet backfilled. The two forms can't collide.
 func UserKey(u *lnbits.User) string {
+	if u != nil && u.LimitsKey != "" {
+		return u.LimitsKey
+	}
 	if HasTelegram(u) {
 		return strconv.FormatInt(u.Telegram.ID, 10)
 	}
