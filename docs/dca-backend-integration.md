@@ -32,7 +32,25 @@ Detailed references, if you need more: [send-api-ed25519.md](send-api-ed25519.md
 2. **User wallets.** Mini App and web app users send sats and pay invoices from **their own** bot wallets. DCA BE relays these calls, signed with the **P2P key**. The Telegram login is checked once, at login (`/api/v1/init`); after that DCA BE's own session names the user with `X-BDB-User` (§5–§6).
 3. **Callback.** When the DCA wallet receives a deposit, the bot calls DCA BE so it can retry failed buys (§7).
 
-### 1.1 The two keys
+### 1.1 Account IDs
+
+Every bot wallet has an **account ID**, a UUID that DCA BE and the bot both use for the member. Wherever a call names a user by Telegram ID it also accepts the account ID (§4.1, §4.4, §4.5, §4.7, §5.2, §6.3), and answers include `account_id`.
+
+For a Telegram wallet the account ID is a UUIDv5 of the Telegram ID, so DCA BE can work it out without asking the bot:
+
+```
+account_id = uuidv5(namespace = "484eb627-3584-4d97-af4a-5f90609c1f57", name = "<telegram id in decimal>")
+```
+
+```ts
+import { v5 as uuidv5 } from "uuid";
+const accountId = uuidv5(String(telegramId), "484eb627-3584-4d97-af4a-5f90609c1f57");
+// 111 → "5e687c9e-1a1f-5f4c-8f72-a92e9e6e07db"
+```
+
+Send it in lower case, in the `8-4-4-4-12` form (`X-BDB-User` in any other form gets `401`). The namespace never changes.
+
+### 1.2 The two keys
 
 | Key | Signs | Bot config | If it leaks |
 |---|---|---|---|
@@ -202,7 +220,7 @@ All of these are signed as in §3 and only work while `api.send.enabled` is true
 
 | Field | Required | Notes |
 |---|---|---|
-| `to` | yes | Telegram username (no `@`), numeric Telegram ID, Lightning address, or bolt11 invoice (`lnbc…`) |
+| `to` | yes | Telegram username (no `@`), numeric Telegram ID, account ID (§1.1), Lightning address, or bolt11 invoice (`lnbc…`) |
 | `amount` | yes\* | Sats. \*Ignored for bolt11 invoices, which carry their own amount |
 | `memo` | no | **Use a unique memo per order.** A memo that already completed is rejected, so it works as your idempotency key |
 
@@ -240,12 +258,12 @@ Default limits: `min_amount` 1, `max_amount` 1,000,000, `admin_approval_threshol
 ### 4.4 `POST /api/v1/userbalance` — wallet balance
 
 ```json
-{ "telegram_id": 123456789 }
+{ "telegram_id": 123456789 }        // or { "account_id": "59606dd9-7d92-5754-88de-3fc0ad8e251d" }
 ```
 →
 ```json
 {
-  "success": true, "telegram_id": 123456789,
+  "success": true, "telegram_id": 123456789, "account_id": "59606dd9-7d92-5754-88de-3fc0ad8e251d",
   "balance": 5000, "balance_lkr": "…",
   "available_balance": 500, "available_balance_lkr": "…",
   "pot_balance": 4500, "pot_balance_lkr": "…",
@@ -266,9 +284,9 @@ Default limits: `min_amount` 1, `max_amount` 1,000,000, `admin_approval_threshol
 ### 4.5 `POST /api/v1/usertransactions` — a user's history
 
 ```json
-{ "telegram_id": 123456789, "limit": 100, "offset": 0 }
+{ "telegram_id": 123456789, "limit": 100, "offset": 0 }   // or "account_id" instead of "telegram_id"
 ```
-→ `{ "success": true, "count": 2, "transactions": [ … ] }`, newest first. **Every entry has the same fields**, with `""` or `0` when a value is unknown:
+→ `{ "success": true, "telegram_id": 123456789, "account_id": "…", "count": 2, "transactions": [ … ] }`, newest first. **Every entry has the same fields**, with `""` or `0` when a value is unknown:
 
 ```json
 { "id": 812, "time": "2026-11-20T03:30:00Z", "direction": "incoming", "from_id": 222, "to_id": 123456789, "from_user": "@bob", "to_user": "@alice", "type": "p2p_send", "amount": 1000, "amount_lkr": "…", "memo": "lunch", "success": true, "fee": 0, "status": "success", "payment_hash": "9c1f…" }
@@ -301,7 +319,7 @@ Needs `can_collect: true` on the wallet. **The sats move at once, with no approv
 
 **`POST /api/v1/collect`**
 
-Signed with the **send key**, but with its own signed text. The user to charge goes in **`X-BDB-User: <telegram_id>`**, and is signed as the seventh line:
+Signed with the **send key**, but with its own signed text. The user to charge goes in **`X-BDB-User: <telegram_id>`** (or their account ID, §1.1), and is signed as the seventh line:
 
 ```
 BDB-COLLECT-ED25519-V1
@@ -310,7 +328,7 @@ POST
                                   (empty query line)
 <TIMESTAMP>
 <NONCE>
-<telegram_id>                     exactly as in X-BDB-User
+<telegram_id or account_id>       exactly as in X-BDB-User
 <hex sha256 of the exact body bytes>
 ```
 
@@ -320,7 +338,7 @@ POST
 
 | Field | Notes |
 |---|---|
-| `X-BDB-User` (header) | The user to charge: numeric Telegram ID. They must have a bot wallet (started the bot, or `/api/v1/init`, §6.1), otherwise `404 recipient_not_found` |
+| `X-BDB-User` (header) | The user to charge: numeric Telegram ID, or account ID in lower case. They must have a bot wallet (started the bot, or `/api/v1/init`, §6.1), otherwise `404 recipient_not_found` |
 | `amount` | Sats, at most the wallet's `max_amount` |
 | `memo` | Optional. Shown in the user's history |
 | `external_id` | 8–128 chars, unique per charge: **use your order ID**. A retry with it returns the same request (`200` instead of `201`) and never charges twice. The same ID with a different user, amount or memo → `409 idempotency_conflict` |
@@ -333,8 +351,8 @@ Returns `201` with the request, already charged. At most 10 charges per wallet p
 {
   "id": "col-…", "status": "approved", "paid": true,
   "amount": 50000, "amount_lkr": "…", "memo": "Sell order #812", "external_id": "order-812",
-  "payer": { "telegram_id": 111, "username": "alice" },
-  "collector": { "telegram_id": 999, "username": "BiccoindeepaDSA", "name": "…" },
+  "payer": { "telegram_id": 111, "account_id": "5e687c9e-…", "username": "alice" },
+  "collector": { "telegram_id": 999, "account_id": "…", "username": "BiccoindeepaDSA", "name": "…" },
   "expires_at": "…", "created_at": "…",
   "transfer": { "id": "p2p-col-…", "status": "completed", "…": "…" }
 }
@@ -399,7 +417,7 @@ BDB-P2P-ED25519-V1
 
 ### 5.2 Every other call: `X-BDB-User`
 
-Send `X-BDB-User: <telegram_id>` and **no** Telegram header:
+Send `X-BDB-User: <telegram_id>` (or the account ID, §1.1) and **no** Telegram header:
 
 ```
 BDB-P2P-ED25519-V2
@@ -408,13 +426,13 @@ BDB-P2P-ED25519-V2
 <QUERY>
 <TIMESTAMP>
 <NONCE>
-<telegram_id>                exactly as in X-BDB-User
+<telegram_id or account_id>  exactly as in X-BDB-User
 <hex sha256 of the exact body bytes>
 ```
 
 | What happens | Answer |
 |---|---|
-| A user with no bot wallet | `403 sender_not_found`: call `/api/v1/init` first |
+| A user with no bot wallet, or an account ID no wallet has | `403 sender_not_found`: call `/api/v1/init` first |
 | `X-BDB-User` missing, or a Telegram credential sent instead | `401 unauthorized` |
 | `X-BDB-User` sent to `/api/v1/init` | `401 login_required` |
 
@@ -468,7 +486,7 @@ The **login** call, and the only one that carries the Telegram credential (§5.1
 
 ```json
 {
-  "telegram_id": 111, "username": "alice", "name": "Alice",
+  "telegram_id": 111, "account_id": "5e687c9e-1a1f-5f4c-8f72-a92e9e6e07db", "username": "alice", "name": "Alice",
   "balance": 0, "balance_lkr": "…",
   "limits": { "max_amount": 100000, "daily_limit": 500000, "daily_used": 0, "daily_remaining": 500000 },
   "created": true,
@@ -484,14 +502,14 @@ The **login** call, and the only one that carries the Telegram credential (§5.1
 ### 6.2 `GET /api/v1/p2p/me`
 
 ```json
-{ "telegram_id": 111, "username": "alice", "name": "Alice", "balance": 250000, "balance_lkr": "…",
+{ "telegram_id": 111, "account_id": "5e687c9e-…", "username": "alice", "name": "Alice", "balance": 250000, "balance_lkr": "…",
   "limits": { "max_amount": 100000, "daily_limit": 500000, "daily_used": 60000, "daily_remaining": 440000 } }
 ```
 
 ### 6.3 Send to another bot user
 
-1. **`POST /api/v1/p2p/resolve`** `{ "to": "@bob" }` (also accepts `"bob"` or `"123456789"`) → `{ "telegram_id": 222, "username": "bob", "name": "Bob Silva" }`. Show the `name` on the review screen. Users who can't receive get `404 recipient_not_found`.
-2. **`POST /api/v1/p2p/send`** `{ "to_telegram_id": 222, "amount": 1000, "memo": "lunch", "idempotency_key": "<uuid>" }` → a transfer (§6.5).
+1. **`POST /api/v1/p2p/resolve`** `{ "to": "@bob" }` (also accepts `"bob"`, `"123456789"` or an account ID) → `{ "telegram_id": 222, "account_id": "…", "username": "bob", "name": "Bob Silva" }`. Show the `name` on the review screen. Users who can't receive get `404 recipient_not_found`.
+2. **`POST /api/v1/p2p/send`** `{ "to_telegram_id": 222, "amount": 1000, "memo": "lunch", "idempotency_key": "<uuid>" }` → a transfer (§6.5). Send `to_account_id` instead of `to_telegram_id` to name the recipient by account ID; sending both is `400 invalid_recipient`.
 
 ### 6.4 Pay a Lightning invoice
 

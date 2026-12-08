@@ -164,10 +164,10 @@ func (bot *TipBot) P2PSender(telegramID int64) (*lnbits.User, error) {
 	return u, nil
 }
 
-// P2PResolve finds a recipient by "@username", "username" or a numeric
-// Telegram ID. Only users who started the bot can receive. Users who can't
-// receive get the same answer as unknown users, so the lookup does not reveal
-// who is banned.
+// P2PResolve finds a recipient by "@username", "username", a numeric
+// Telegram ID or an account ID. Only users who started the bot can receive.
+// Users who can't receive get the same answer as unknown users, so the lookup
+// does not reveal who is banned.
 func (bot *TipBot) P2PResolve(identifier string) (*lnbits.User, error) {
 	id := strings.TrimPrefix(strings.TrimSpace(identifier), "@")
 	if id == "" || len(id) > 64 {
@@ -177,7 +177,9 @@ func (bot *TipBot) P2PResolve(identifier string) (*lnbits.User, error) {
 		u   *lnbits.User
 		err error
 	)
-	if n, perr := strconv.ParseInt(id, 10, 64); perr == nil && n > 0 {
+	if accountID, ok := ParseAccountID(id); ok {
+		u, err = GetUserByAccountID(accountID, *bot)
+	} else if n, perr := strconv.ParseInt(id, 10, 64); perr == nil && n > 0 {
 		u, err = GetUserByTelegramID(n, *bot)
 	} else {
 		u, err = GetUserByTelegramUsername(id, *bot)

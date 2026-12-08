@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/LightningTipBot/LightningTipBot/internal"
+	"github.com/LightningTipBot/LightningTipBot/internal/telegram"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -116,8 +117,8 @@ func (c sigCheck) verify(w http.ResponseWriter, r *http.Request) string {
 		if len(vals) != 1 {
 			return deny(http.StatusUnauthorized, "X-BDB-User is required", "missing or repeated %s for %q", UserHeader, id)
 		}
-		if n, err := strconv.ParseInt(vals[0], 10, 64); err != nil || n <= 0 || strconv.FormatInt(n, 10) != vals[0] {
-			return deny(http.StatusUnauthorized, "X-BDB-User must be a numeric Telegram user ID", "bad %s for %q", UserHeader, id)
+		if !validUserRef(vals[0]) {
+			return deny(http.StatusUnauthorized, "X-BDB-User must be a numeric Telegram user ID or an account ID", "bad %s for %q", UserHeader, id)
 		}
 		user = vals[0]
 	}
@@ -187,8 +188,8 @@ func WalletAuthMiddleware(next http.HandlerFunc) http.HandlerFunc {
 
 // CollectAuthMiddleware authenticates POST /api/v1/collect: the wallet's
 // Ed25519 signature over the collect signed text, which covers the payer in
-// X-BDB-User. It puts the wallet ID and the payer's Telegram ID in the
-// request context.
+// X-BDB-User. It puts the wallet ID and the payer (X-BDB-User as sent: a
+// Telegram ID or an account ID) in the request context.
 func CollectAuthMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		check := sigCheck{
@@ -206,7 +207,7 @@ func CollectAuthMiddleware(next http.HandlerFunc) http.HandlerFunc {
 		if walletID == "" {
 			return
 		}
-		payer, _ := strconv.ParseInt(r.Header.Get(UserHeader), 10, 64) // checked by verify
+		payer := r.Header.Get(UserHeader) // a Telegram ID or account ID, checked by verify
 		ctx := context.WithValue(r.Context(), "authenticated_wallet", walletID)
 		ctx = context.WithValue(ctx, collectPayerKey{}, payer)
 		next.ServeHTTP(w, r.WithContext(ctx))
@@ -235,4 +236,14 @@ func AnalyticsAuthMiddleware(next http.HandlerFunc) http.HandlerFunc {
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), "analytics_api_key", keyID)))
 	}
+}
+
+// validUserRef reports whether v names a user in its canonical form: a
+// positive decimal Telegram ID, or a lower-case account ID.
+func validUserRef(v string) bool {
+	if id, ok := telegram.ParseAccountID(v); ok {
+		return id == v
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	return err == nil && n > 0 && strconv.FormatInt(n, 10) == v
 }

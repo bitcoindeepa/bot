@@ -43,6 +43,7 @@ type User struct {
 	AnonID       string       `json:"anon_id"`
 	AnonIDSha256 string       `json:"anon_id_sha256"`
 	UUID         string       `json:"uuid"`
+	AccountID    string       `json:"account_id"` // shared with the DCA backend; see telegram.TelegramAccountID
 	Banned       bool         `json:"banned"`
 	Settings     *Settings    `json:"settings" gorm:"foreignKey:id"`
 }

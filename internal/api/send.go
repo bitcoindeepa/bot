@@ -25,7 +25,7 @@ import (
 
 // SendRequest represents the JSON request for the send API
 type SendRequest struct {
-	To     string `json:"to"`     // Telegram username (without @), Telegram ID, or wallet ID
+	To     string `json:"to"`     // Telegram username (without @), Telegram ID, account ID, or Lightning address
 	Amount int64  `json:"amount"` // Amount in satoshis
 	Memo   string `json:"memo"`   // Optional memo
 }
@@ -256,7 +256,15 @@ func (s Service) Send(w http.ResponseWriter, r *http.Request) {
 
 	// Try to find recipient by Telegram username or ID
 	var toUser *lnbits.User
-	if isTelegramID(toIdentifier) {
+	if accountID, ok := telegram.ParseAccountID(toIdentifier); ok {
+		toUser, err = telegram.GetUserByAccountID(accountID, *s.Bot)
+		if err != nil {
+			log.Errorf("[api/send] Could not find recipient account %s: %v", accountID, err)
+			RespondError(w, fmt.Sprintf("Recipient '%s' not found or has no wallet", accountID))
+			return
+		}
+		log.Infof("[api/send] Found recipient by account ID: %s", accountID)
+	} else if isTelegramID(toIdentifier) {
 		// It's a Telegram ID
 		telegramID, err := strconv.ParseInt(toIdentifier, 10, 64)
 		if err != nil {

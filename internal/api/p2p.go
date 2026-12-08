@@ -229,9 +229,23 @@ func (p *P2PService) p2pServiceUser(w http.ResponseWriter, r *http.Request) (*tb
 		p2pFail(w, http.StatusUnauthorized, "unauthorized", "X-BDB-User is required.")
 		return nil, false
 	}
+	// One rule for every endpoint (CollectAuthMiddleware too): the header is
+	// signed, so it must be the exact form we look up.
+	if !validUserRef(raw) {
+		p2pFail(w, http.StatusUnauthorized, "unauthorized", "X-BDB-User must be a numeric Telegram user ID or a lower-case account ID.")
+		return nil, false
+	}
+	if accountID, ok := telegram.ParseAccountID(raw); ok {
+		u, err := telegram.GetUserByAccountID(accountID, *p.Bot)
+		if err != nil || u.Telegram == nil || u.Telegram.ID <= 0 {
+			p2pFail(w, http.StatusForbidden, "sender_not_found", "No wallet has this account ID.")
+			return nil, false
+		}
+		return &tb.User{ID: u.Telegram.ID}, true
+	}
 	id, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil || id <= 0 {
-		p2pFail(w, http.StatusUnauthorized, "unauthorized", "X-BDB-User must be a numeric Telegram user ID.")
+		p2pFail(w, http.StatusUnauthorized, "unauthorized", "X-BDB-User must be a numeric Telegram user ID or an account ID.")
 		return nil, false
 	}
 	return &tb.User{ID: id}, true
@@ -302,11 +316,33 @@ func decodeBody(w http.ResponseWriter, r *http.Request, v interface{}) bool {
 // RecipientResponse is what the Mini App shows on its review screen.
 type RecipientResponse struct {
 	TelegramID int64  `json:"telegram_id"`
+	AccountID  string `json:"account_id,omitempty"`
 	Username   string `json:"username,omitempty"`
 	Name       string `json:"name"`
 }
 
-// Resolve: POST /api/v1/p2p/resolve {"to": "@name" | "123456"}
+// recipient describes a bot user who has a Telegram account.
+func recipient(telegramID int64, username, name string) RecipientResponse {
+	r := RecipientResponse{TelegramID: telegramID, Username: username, Name: name}
+	if telegramID > 0 {
+		r.AccountID = telegram.TelegramAccountID(telegramID)
+	}
+	return r
+}
+
+// accountIDOf is u's account ID, worked out from its Telegram ID if the
+// record doesn't have it yet.
+func accountIDOf(u *lnbits.User) string {
+	if u.AccountID != "" {
+		return u.AccountID
+	}
+	if u.Telegram != nil && u.Telegram.ID > 0 {
+		return telegram.TelegramAccountID(u.Telegram.ID)
+	}
+	return ""
+}
+
+// Resolve: POST /api/v1/p2p/resolve {"to": "@name" | "123456" | account ID}
 func (p *P2PService) Resolve(w http.ResponseWriter, r *http.Request) {
 	sender := p2pSender(r)
 	if p.limited(w, p.readRate, sender) {
@@ -327,7 +363,9 @@ func (p *P2PService) Resolve(w http.ResponseWriter, r *http.Request) {
 		p2pFail(w, http.StatusBadRequest, "self_send", "You can't send to yourself.")
 		return
 	}
-	p2pWriteJSON(w, http.StatusOK, RecipientResponse{TelegramID: u.Telegram.ID, Username: u.Telegram.Username, Name: telegram.DisplayName(u.Telegram)})
+	resp := recipient(u.Telegram.ID, u.Telegram.Username, telegram.DisplayName(u.Telegram))
+	resp.AccountID = accountIDOf(u)
+	p2pWriteJSON(w, http.StatusOK, resp)
 }
 
 // TransferResponse describes a transfer to the Mini App.
@@ -353,7 +391,8 @@ func toTransferResponse(t *telegram.P2PTransfer) TransferResponse {
 		Fee: t.Fee, Memo: t.Memo, PaymentHash: t.PaymentHash, Description: t.Description, Error: t.Error, CreatedAt: t.CreatedAt,
 	}
 	if t.Kind == telegram.P2PKindInternal {
-		resp.To = &RecipientResponse{TelegramID: t.ToTelegramID, Username: t.ToUsername, Name: t.ToName}
+		to := recipient(t.ToTelegramID, t.ToUsername, t.ToName)
+		resp.To = &to
 		// The hash of the invoice the internal send paid: the same payment_hash
 		// its row has in /api/v1/usertransactions, so a caller (the DCA backend
 		// for a sale's collect) can find that row exactly.
@@ -376,7 +415,7 @@ func statusCode(t *telegram.P2PTransfer) int {
 	return http.StatusOK
 }
 
-// Send: POST /api/v1/p2p/send {"to_telegram_id", "amount", "memo", "idempotency_key"}
+// Send: POST /api/v1/p2p/send {"to_telegram_id" | "to_account_id", "amount", "memo", "idempotency_key"}
 func (p *P2PService) Send(w http.ResponseWriter, r *http.Request) {
 	sender := p2pSender(r)
 	if p.limited(w, p.payRate, sender) {
@@ -384,12 +423,30 @@ func (p *P2PService) Send(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		ToTelegramID   int64  `json:"to_telegram_id"`
+		ToAccountID    string `json:"to_account_id"`
 		Amount         int64  `json:"amount"`
 		Memo           string `json:"memo"`
 		IdempotencyKey string `json:"idempotency_key"`
 	}
 	if !decodeBody(w, r, &req) {
 		return
+	}
+	if req.ToAccountID != "" {
+		if req.ToTelegramID != 0 {
+			p2pFail(w, http.StatusBadRequest, "invalid_recipient", "Send to_telegram_id or to_account_id, not both.")
+			return
+		}
+		accountID, ok := telegram.ParseAccountID(req.ToAccountID)
+		if !ok {
+			p2pFail(w, http.StatusBadRequest, "invalid_recipient", "to_account_id must be an account ID.")
+			return
+		}
+		to, err := p.Bot.P2PResolve(accountID)
+		if err != nil {
+			p2pWriteErr(w, err)
+			return
+		}
+		req.ToTelegramID = to.Telegram.ID
 	}
 	t, _, err := p.Bot.P2PStartSend(sender, req.ToTelegramID, req.Amount, req.Memo, req.IdempotencyKey)
 	if err != nil && t == nil {
@@ -502,7 +559,8 @@ func (p *P2PService) meBody(sender *lnbits.User) (map[string]interface{}, error)
 		remaining = 0
 	}
 	return map[string]interface{}{
-		"telegram_id": sender.Telegram.ID, "username": sender.Telegram.Username, "name": telegram.DisplayName(sender.Telegram),
+		"telegram_id": sender.Telegram.ID, "account_id": accountIDOf(sender),
+		"username": sender.Telegram.Username, "name": telegram.DisplayName(sender.Telegram),
 		"balance": balance, "balance_lkr": thirdparty.FormatSatsWithLKR(balance),
 		"limits": map[string]int64{
 			"max_amount": cfg.MaxAmount, "daily_limit": cfg.DailyLimit, "daily_used": used,
@@ -545,7 +603,7 @@ func (p *P2PService) Init(w http.ResponseWriter, r *http.Request) {
 	}
 	body, err := p.meBody(u)
 	if err != nil {
-		body = map[string]interface{}{"telegram_id": u.Telegram.ID, "username": u.Telegram.Username, "name": telegram.DisplayName(u.Telegram)}
+		body = map[string]interface{}{"telegram_id": u.Telegram.ID, "account_id": accountIDOf(u), "username": u.Telegram.Username, "name": telegram.DisplayName(u.Telegram)}
 	}
 	body["created"] = created
 	status := http.StatusOK
