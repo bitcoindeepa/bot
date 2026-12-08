@@ -48,11 +48,13 @@ func accountService(t *testing.T) *P2PService {
 		t.Fatal(err)
 	}
 	return &P2PService{
-		Bot:        &telegram.TipBot{DB: &telegram.Databases{Users: db}, Bunt: bunt, Telegram: tg},
-		payRate:    newRateLimiter(100, time.Minute),
-		readRate:   newRateLimiter(100, time.Minute),
-		pollRate:   newRateLimiter(100, time.Minute),
-		newWallets: newRateLimiter(100, time.Minute),
+		Bot:           &telegram.TipBot{DB: &telegram.Databases{Users: db}, Bunt: bunt, Telegram: tg},
+		payRate:       newRateLimiter(100, time.Minute),
+		readRate:      newRateLimiter(100, time.Minute),
+		pollRate:      newRateLimiter(100, time.Minute),
+		newWallets:    newRateLimiter(100, time.Minute),
+		newAppWallets: newRateLimiter(100, time.Minute),
+		creating:      newKeyedLock(),
 	}
 }
 
