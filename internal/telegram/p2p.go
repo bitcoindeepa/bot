@@ -88,6 +88,8 @@ type P2PTransfer struct {
 	ToTelegramID   int64     `json:"to_telegram_id,omitempty"`
 	FromAccountID  string    `json:"from_account_id,omitempty"`
 	ToAccountID    string    `json:"to_account_id,omitempty"`
+	FromUserKey    string    `json:"from_user_key,omitempty"` // UserKey of the sender when created
+	ToUserKey      string    `json:"to_user_key,omitempty"`   // UserKey of the recipient when created
 	ToUsername     string    `json:"to_username,omitempty"`
 	ToName         string    `json:"to_name,omitempty"`
 	Invoice        string    `json:"invoice,omitempty"`
@@ -116,10 +118,20 @@ type P2PTransfer struct {
 }
 
 // FromKey is the sender's UserKey.
-func (t *P2PTransfer) FromKey() string { return refKey(t.FromTelegramID, t.FromAccountID) }
+func (t *P2PTransfer) FromKey() string {
+	if t.FromUserKey != "" {
+		return t.FromUserKey
+	}
+	return refKey(t.FromTelegramID, t.FromAccountID)
+}
 
 // ToKey is the recipient's UserKey, for an internal send.
-func (t *P2PTransfer) ToKey() string { return refKey(t.ToTelegramID, t.ToAccountID) }
+func (t *P2PTransfer) ToKey() string {
+	if t.ToUserKey != "" {
+		return t.ToUserKey
+	}
+	return refKey(t.ToTelegramID, t.ToAccountID)
+}
 
 // ToAccount is the recipient's account ID: stored, or worked out from the
 // Telegram ID for transfers made before account IDs.
@@ -282,8 +294,8 @@ func (bot *TipBot) P2PStartSend(from *lnbits.User, toRef string, amount int64, m
 	}
 	t := &P2PTransfer{
 		Base: storage.New(storage.ID(newP2PID())), Kind: P2PKindInternal, Status: P2PProcessing,
-		FromTelegramID: TelegramIDOf(from), FromAccountID: AccountIDOf(from),
-		ToTelegramID: TelegramIDOf(to), ToAccountID: AccountIDOf(to),
+		FromTelegramID: TelegramIDOf(from), FromAccountID: AccountIDOf(from), FromUserKey: UserKey(from),
+		ToTelegramID: TelegramIDOf(to), ToAccountID: AccountIDOf(to), ToUserKey: UserKey(to),
 		ToUsername: TelegramUsernameOf(to), ToName: DisplayName(to.Telegram),
 		Amount: amount, Memo: memo, IdempotencyKey: idemKey,
 	}
@@ -336,7 +348,7 @@ func (bot *TipBot) P2PStartInvoice(from *lnbits.User, invoice, memo, idemKey str
 	}
 	t := &P2PTransfer{
 		Base: storage.New(storage.ID(newP2PID())), Kind: P2PKindInvoice, Status: P2PProcessing,
-		FromTelegramID: TelegramIDOf(from), FromAccountID: AccountIDOf(from),
+		FromTelegramID: TelegramIDOf(from), FromAccountID: AccountIDOf(from), FromUserKey: UserKey(from),
 		Invoice:     strings.TrimPrefix(strings.ToLower(strings.TrimSpace(invoice)), "lightning:"),
 		PaymentHash: dec.PaymentHash, Description: dec.Description,
 		Amount: dec.Amount, Memo: memo, IdempotencyKey: idemKey,

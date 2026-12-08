@@ -51,6 +51,8 @@ type CollectRequest struct {
 	ToName          string    `json:"to_name,omitempty"`
 	PayerTelegramID int64     `json:"payer_telegram_id"` // 0 for a wallet without Telegram
 	PayerAccountID  string    `json:"payer_account_id,omitempty"`
+	PayerUserKey    string    `json:"payer_user_key,omitempty"` // UserKey of the payer when created
+	ToUserKey       string    `json:"to_user_key,omitempty"`    // UserKey of the collector when created
 	PayerUsername   string    `json:"payer_username,omitempty"`
 	Amount          int64     `json:"amount"`
 	Memo            string    `json:"memo,omitempty"`
@@ -59,7 +61,12 @@ type CollectRequest struct {
 }
 
 // PayerKey is the payer's UserKey.
-func (c *CollectRequest) PayerKey() string { return refKey(c.PayerTelegramID, c.PayerAccountID) }
+func (c *CollectRequest) PayerKey() string {
+	if c.PayerUserKey != "" {
+		return c.PayerUserKey
+	}
+	return refKey(c.PayerTelegramID, c.PayerAccountID)
+}
 
 // PayerAccount is the payer's account ID: stored, or worked out from the
 // Telegram ID for requests made before account IDs.
@@ -109,6 +116,7 @@ func (bot *TipBot) CollectCreate(walletID string, collector, payer *lnbits.User,
 		Base: storage.New(storage.ID(newCollectID())), Status: CollectPending, WalletID: walletID,
 		ToTelegramID: TelegramIDOf(collector), ToAccountID: AccountIDOf(collector), ToUsername: TelegramUsernameOf(collector), ToName: DisplayName(collector.Telegram),
 		PayerTelegramID: TelegramIDOf(payer), PayerAccountID: AccountIDOf(payer), PayerUsername: TelegramUsernameOf(payer),
+		PayerUserKey: UserKey(payer), ToUserKey: UserKey(collector),
 		Amount: amount, Memo: memo, ExternalID: externalID, ExpiresAt: time.Now().Add(CollectExpiry),
 	}
 	id, created, err := bot.Bunt.GetOrSet(fmt.Sprintf("collect-ext:%s:%s", walletID, externalID), c.ID, p2pIdempotencyTTL)
@@ -218,7 +226,7 @@ func (bot *TipBot) collectApprove(c *CollectRequest, payer *lnbits.User) (t *P2P
 	}
 	t = &P2PTransfer{
 		Base: storage.New(storage.ID(c.TransferID())), Kind: P2PKindInternal, Status: P2PProcessing,
-		FromTelegramID: TelegramIDOf(payer), FromAccountID: AccountIDOf(payer), ToTelegramID: c.ToTelegramID, ToAccountID: c.ToAccountID, ToUsername: c.ToUsername, ToName: c.ToName,
+		FromTelegramID: TelegramIDOf(payer), FromAccountID: AccountIDOf(payer), FromUserKey: UserKey(payer), ToUserKey: c.ToUserKey, ToTelegramID: c.ToTelegramID, ToAccountID: c.ToAccountID, ToUsername: c.ToUsername, ToName: c.ToName,
 		Amount: c.Amount, Memo: c.Memo, IdempotencyKey: "collect:" + c.ID, CollectID: c.ID,
 	}
 	if err := bot.p2pSave(t); err != nil {
