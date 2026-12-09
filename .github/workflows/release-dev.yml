@@ -56,7 +56,9 @@ jobs:
           tag_prefix: ""
 
       - name: Create local tag
-        run: git tag ${{ steps.tag_version.outputs.new_tag }}
+        env:
+          NEW_TAG: ${{ steps.tag_version.outputs.new_tag }}
+        run: git tag "$NEW_TAG"
 
       - name: Run GoReleaser (dev)
         uses: goreleaser/goreleaser-action@v5
@@ -68,31 +70,35 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Mark as prerelease
-        run: gh release edit ${{ steps.tag_version.outputs.new_tag }} --prerelease
+        run: gh release edit "$NEW_TAG" --prerelease
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NEW_TAG: ${{ steps.tag_version.outputs.new_tag }}
 
       - name: Notify Telegram (Dev)
         if: success()
+        env:
+          NEW_TAG: ${{ steps.tag_version.outputs.new_tag }}
         run: |
-          IFS=',' read -ra TARGETS <<< "${{ env.CHAT_ID }}"
+          # BOT_TOKEN and CHAT_ID come from job env; GITHUB_SHA, GITHUB_ACTOR and
+          # GITHUB_REPOSITORY are default runner env vars.
+          text="🧪 *New Dev Build Published!*%0A%0A*Tag:* ${NEW_TAG}%0A*Commit:* ${GITHUB_SHA}%0A*Author:* ${GITHUB_ACTOR}%0A%0A[View Release](https://github.com/${GITHUB_REPOSITORY}/releases/tag/${NEW_TAG})"
+          IFS=',' read -ra TARGETS <<< "$CHAT_ID"
           for target in "${TARGETS[@]}"; do
             target=$(echo "$target" | xargs)
             if [[ -z "$target" ]]; then
               continue
             fi
+            thread_args=()
             if [[ "$target" == *":"* ]]; then
               chat_id=${target%%:*}
-              thread_id=${target#*:}
-              curl -s -X POST https://api.telegram.org/bot${{ env.BOT_TOKEN }}/sendMessage \
-                -d chat_id="$chat_id" \
-                -d message_thread_id="$thread_id" \
-                -d text="🧪 *New Dev Build Published!*%0A%0A*Tag:* ${{ steps.tag_version.outputs.new_tag }}%0A*Commit:* ${{ github.sha }}%0A*Author:* ${{ github.actor }}%0A%0A[View Release](https://github.com/${{ github.repository }}/releases/tag/${{ steps.tag_version.outputs.new_tag }})" \
-                -d parse_mode="Markdown"
+              thread_args=(-d "message_thread_id=${target#*:}")
             else
-              curl -s -X POST https://api.telegram.org/bot${{ env.BOT_TOKEN }}/sendMessage \
-                -d chat_id="$target" \
-                -d text="🧪 *New Dev Build Published!*%0A%0A*Tag:* ${{ steps.tag_version.outputs.new_tag }}%0A*Commit:* ${{ github.sha }}%0A*Author:* ${{ github.actor }}%0A%0A[View Release](https://github.com/${{ github.repository }}/releases/tag/${{ steps.tag_version.outputs.new_tag }})" \
-                -d parse_mode="Markdown"
+              chat_id=$target
             fi
+            curl -s -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
+              -d chat_id="$chat_id" \
+              "${thread_args[@]}" \
+              -d text="$text" \
+              -d parse_mode="Markdown"
           done
