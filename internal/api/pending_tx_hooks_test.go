@@ -28,12 +28,12 @@ func TestPendingTxHooksKeepHashAndStatus(t *testing.T) {
 	storage.SetPendingTxPaymentHashFn(id, "") // an empty hash changes nothing
 	storage.UpdatePendingTxStatusFn(id, storage.TxStatusExecuted, "admin")
 
-	got := &PendingTransaction{Base: storage.New(storage.ID(id))}
-	sn, err := got.Get(got, bot.Bunt)
-	if err != nil {
+	// Read BuntDB directly: Base.Get would return the cached pointer both hooks
+	// changed, which says nothing about what was persisted.
+	ptx := &PendingTransaction{Base: storage.New(storage.ID(id))}
+	if err := bot.Bunt.Get(ptx); err != nil {
 		t.Fatal(err)
 	}
-	ptx := sn.(*PendingTransaction)
 	if ptx.PaymentHash != "hash123" || ptx.Status != storage.TxStatusExecuted || ptx.ApprovedBy != "admin" {
 		t.Fatalf("got hash=%q status=%q by=%q", ptx.PaymentHash, ptx.Status, ptx.ApprovedBy)
 	}
