@@ -37,12 +37,20 @@ jobs:
           dry_run: true
           tag_prefix: "v"
 
+      # github-tag-action has no major/minor/patch outputs; build the dev tag
+      # from new_version (e.g. 1.21.0-dev.0 -> v1.21.0-<sha>).
+      - name: Dev tag name
+        id: devtag
+        run: |
+          v="${{ steps.calc_version.outputs.new_version }}"
+          echo "tag=v${v%%-*}-${{ steps.vars.outputs.sha_short }}" >> "$GITHUB_OUTPUT"
+
       - name: Tag dev build
         id: tag_version
         uses: mathieudutour/github-tag-action@v6.1
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
-          custom_tag: v${{ steps.calc_version.outputs.major }}.${{ steps.calc_version.outputs.minor }}.${{ steps.calc_version.outputs.patch }}-${{ steps.vars.outputs.sha_short }}
+          custom_tag: ${{ steps.devtag.outputs.tag }}
           tag_prefix: ""
 
       - name: Create local tag
