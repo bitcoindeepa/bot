@@ -41,9 +41,11 @@ jobs:
       # from new_version (e.g. 1.21.0-dev.0 -> v1.21.0-<sha>).
       - name: Dev tag name
         id: devtag
+        env:
+          NEW_VERSION: ${{ steps.calc_version.outputs.new_version }}
+          SHA_SHORT: ${{ steps.vars.outputs.sha_short }}
         run: |
-          v="${{ steps.calc_version.outputs.new_version }}"
-          echo "tag=v${v%%-*}-${{ steps.vars.outputs.sha_short }}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${NEW_VERSION%%-*}-${SHA_SHORT}" >> "$GITHUB_OUTPUT"
 
       - name: Tag dev build
         id: tag_version
