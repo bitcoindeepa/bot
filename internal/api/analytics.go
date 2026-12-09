@@ -202,8 +202,8 @@ func (s Service) GetTransactionAnalytics(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		targetUsers = append(targetUsers, user)
-	} else {
-		// Get all users if no specific user requested
+	} else if includeExternal {
+		// Every wallet's LNbits payments: only then are all user rows needed
 		var allUsers []*lnbits.User
 		tx := s.Bot.DB.Users.Find(&allUsers)
 		if tx.Error != nil {

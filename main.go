@@ -128,6 +128,9 @@ func startApiServer(bot *telegram.TipBot) {
 	if internal.IsAPIAnalyticsEnabled() {
 		s.AppendRoute(`/api/v1/analytics/transactions`, api.AnalyticsAuthMiddleware(apiService.GetTransactionAnalytics), http.MethodGet)
 		s.AppendRoute(`/api/v1/analytics/user/{user_id}/transactions`, api.AnalyticsAuthMiddleware(apiService.GetUserTransactionHistory), http.MethodGet)
+		s.AppendRoute(`/api/v1/analytics/stats`, api.AnalyticsAuthMiddleware(apiService.GetAnalyticsStats), http.MethodGet)
+		s.AppendRoute(`/api/v1/analytics/users`, api.AnalyticsAuthMiddleware(apiService.ListAnalyticsUsers), http.MethodGet)
+		s.AppendRoute(`/api/v1/analytics/users/{ref}`, api.AnalyticsAuthMiddleware(apiService.GetAnalyticsUser), http.MethodGet)
 		log.Infof("Analytics API endpoints registered with Ed25519 signatures")
 	} else {
 		log.Infof("Analytics API endpoints disabled in configuration")
