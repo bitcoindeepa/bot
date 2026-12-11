@@ -42,6 +42,10 @@ func ParseAccountID(s string) (string, bool) {
 	return s, true
 }
 
+// isTelegramAccountID reports whether id (canonical) is a version-5 UUID,
+// the kind TelegramAccountID makes. App wallets never have one.
+func isTelegramAccountID(id string) bool { return len(id) == 36 && id[14] == '5' }
+
 // setAccountID gives user its account ID if it has none yet.
 func setAccountID(user *lnbits.User) {
 	if user.AccountID == "" && HasTelegram(user) {
@@ -59,8 +63,10 @@ func GetUserByAccountID(accountID string, bot TipBot) (*lnbits.User, error) {
 	// Two rows can share an account ID only if old data has two rows for one
 	// Telegram user (then the unique index couldn't be built). Never pick one
 	// of them: refuse, so money can't move on the wrong row.
+	// A retired wallet (joined into an app wallet) keeps its account ID for
+	// the record but is never found by it: nothing may pay into it.
 	var users []lnbits.User
-	tx := bot.DB.Users.Where("account_id = ?", id).Limit(2).Find(&users)
+	tx := bot.DB.Users.Where("account_id = ? AND retired_at IS NULL", id).Limit(2).Find(&users)
 	if tx.Error != nil {
 		return nil, tx.Error
 	}
@@ -90,7 +96,10 @@ func GetUserByRef(ref string, bot TipBot) (*lnbits.User, error) {
 	return GetUserByTelegramID(n, bot)
 }
 
-const accountIDIndex = "idx_users_account_id"
+const (
+	accountIDIndex  = "idx_users_account_id"
+	telegramIDIndex = "idx_users_telegram_id"
+)
 
 // migrateAccountIDs gives every Telegram wallet without one its account ID,
 // then indexes the column. It runs on every start; once all rows have an ID
@@ -135,6 +144,10 @@ func migrateAccountIDs(db *gorm.DB) error {
 		return err
 	}
 	if err := db.Exec("UPDATE users SET limits_key = account_id WHERE (limits_key IS NULL OR limits_key = '') AND account_id IS NOT NULL AND account_id <> ''").Error; err != nil {
+		return err
+	}
+	// Chat lookups find a wallet by its Telegram ID (GetLnbitsUser).
+	if err := db.Exec("CREATE INDEX IF NOT EXISTS " + telegramIDIndex + " ON users(telegram_id)").Error; err != nil {
 		return err
 	}
 	// Unique, but only over rows that have one. If old data has two rows for

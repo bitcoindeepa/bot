@@ -180,6 +180,8 @@ func p2pEligible(u *lnbits.User) string {
 		return "has not started the bot yet"
 	case u.Banned || strings.HasPrefix(u.Wallet.Adminkey, "banned_"):
 		return "cannot use the wallet"
+	case u.Retired():
+		return "was joined into another wallet"
 	}
 	return ""
 }

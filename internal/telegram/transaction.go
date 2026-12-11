@@ -1,6 +1,7 @@
 package telegram
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
@@ -100,6 +101,17 @@ func (t *Transaction) SendTransaction(bot *TipBot, from *lnbits.User, to *lnbits
 	t.FromWallet = from.Wallet.ID
 	t.FromLNbitsID = from.ID
 
+	// Many callers pay with a copy of a user stored earlier (inline receives,
+	// tip jars, faucets), so check the database: a wallet that was joined
+	// into an app wallet since then must neither send nor receive.
+	if retired, err := bot.anyRetired(from, to); err != nil || retired {
+		if err == nil {
+			err = errRetiredWallet
+		}
+		log.Warnf("[Send] Refused %s to %s of %d sat: %v", fromUserStr, toUserStr, amount, err)
+		return false, err
+	}
+
 	// check if fromUser has available balance (wallet balance - pot balance)
 	balance, err := bot.GetUserAvailableBalance(from)
 	if err != nil {
@@ -156,4 +168,27 @@ func (t *Transaction) SendTransaction(bot *TipBot, from *lnbits.User, to *lnbits
 	}
 
 	return true, err
+}
+
+// errRetiredWallet: a transfer from or to a retired wallet.
+var errRetiredWallet = errors.New("this wallet was joined into another wallet")
+
+// anyRetired reports whether any of users is a retired wallet, as the
+// database has it now.
+func (bot *TipBot) anyRetired(users ...*lnbits.User) (bool, error) {
+	names := make([]string, 0, len(users))
+	for _, u := range users {
+		if u.Retired() {
+			return true, nil
+		}
+		if u != nil && u.Name != "" {
+			names = append(names, u.Name)
+		}
+	}
+	if len(names) == 0 {
+		return false, nil
+	}
+	var n int64
+	err := bot.DB.Users.Model(&lnbits.User{}).Where("name IN ? AND retired_at IS NOT NULL", names).Count(&n).Error
+	return n > 0, err
 }

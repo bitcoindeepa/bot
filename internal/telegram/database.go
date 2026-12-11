@@ -244,13 +244,21 @@ func GetUserByTelegramID(telegramID int64, bot TipBot) (*lnbits.User, error) {
 	return toUserDb, nil
 }
 
+// telegramCacheKey is the cache key of the wallet of Telegram user id.
+func telegramCacheKey(id int64) string { return "tg-user:" + strconv.FormatInt(id, 10) }
+
 func getCachedUser(u *tb.User, bot TipBot) (*lnbits.User, error) {
-	user := &lnbits.User{Name: strconv.FormatInt(u.ID, 10)}
-	if us, err := bot.Cache.Get(user.Name); err == nil {
+	if us, err := bot.Cache.Get(telegramCacheKey(u.ID)); err == nil {
 		return us.(*lnbits.User), nil
 	}
-	user.Telegram = u
-	return user, gorm.ErrRecordNotFound
+	return &lnbits.User{Name: strconv.FormatInt(u.ID, 10), Telegram: u}, gorm.ErrRecordNotFound
+}
+
+// forgetCachedUser drops the cached wallet of Telegram user id.
+func forgetCachedUser(id int64, bot TipBot) {
+	if bot.Cache.GoCacheStore != nil {
+		bot.Cache.Delete(telegramCacheKey(id))
+	}
 }
 
 // GetLnbitsUser will not update the user in Database.
@@ -259,10 +267,16 @@ func getCachedUser(u *tb.User, bot TipBot) (*lnbits.User, error) {
 // this function will accept users like this:
 // &tb.User{ID: toId, Username: username}
 // without updating the user in storage.
+//
+// The wallet is found by its Telegram ID, not by its database key: a wallet
+// made in the app keeps its key (the account ID) when Telegram is attached to
+// it (JoinTelegramWallet), and the user's old Telegram wallet, whose key is
+// the Telegram ID, is retired with its Telegram ID cleared.
 func GetLnbitsUser(u *tb.User, bot TipBot) (*lnbits.User, error) {
-	user := &lnbits.User{Name: strconv.FormatInt(u.ID, 10)}
-	tx := bot.DB.Users.First(user)
+	user := &lnbits.User{}
+	tx := bot.DB.Users.Where("telegram_id = ?", u.ID).First(user)
 	if tx.Error != nil {
+		user.Name = strconv.FormatInt(u.ID, 10)
 		errmsg := fmt.Sprintf("[GetUser] Couldn't fetch %s from Database: %s", GetUserStr(u), tx.Error.Error())
 		log.Warnln(errmsg)
 		if bot.ErrorLogger != nil {
@@ -275,10 +289,12 @@ func GetLnbitsUser(u *tb.User, bot TipBot) (*lnbits.User, error) {
 	return user, nil
 }
 
+// GetLnbitsUserWithSettings is GetLnbitsUser with the user's settings.
 func GetLnbitsUserWithSettings(u *tb.User, bot TipBot) (*lnbits.User, error) {
-	user := &lnbits.User{Name: strconv.FormatInt(u.ID, 10)}
-	tx := bot.DB.Users.Preload("Settings").First(user)
+	user := &lnbits.User{}
+	tx := bot.DB.Users.Preload("Settings").Where("telegram_id = ?", u.ID).First(user)
 	if tx.Error != nil {
+		user.Name = strconv.FormatInt(u.ID, 10)
 		errmsg := fmt.Sprintf("[GetLnbitsUserWithSettings] Couldn't fetch %s from Database: %s", GetUserStr(u), tx.Error.Error())
 		log.Warnln(errmsg)
 		if bot.ErrorLogger != nil {
@@ -315,8 +331,13 @@ func GetUser(u *tb.User, bot TipBot) (*lnbits.User, error) {
 	return user, err
 }
 
+// updateCachedUser caches a Telegram user's wallet for GetUser. Wallets
+// without Telegram aren't looked up by GetUser, so they aren't cached.
 func updateCachedUser(apiUser *lnbits.User, bot TipBot) {
-	bot.Cache.Set(apiUser.Name, apiUser, &store.Options{Expiration: 1 * time.Minute})
+	if !HasTelegram(apiUser) || apiUser.Retired() {
+		return
+	}
+	bot.Cache.Set(telegramCacheKey(apiUser.Telegram.ID), apiUser, &store.Options{Expiration: 1 * time.Minute})
 }
 
 func telegramUserChanged(apiUser, stateUser *tb.User) bool {
