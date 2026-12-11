@@ -83,6 +83,10 @@ func p2pWriteErr(w http.ResponseWriter, err error) {
 		status = http.StatusTooManyRequests
 	case "collector_not_allowed":
 		status = http.StatusForbidden
+	case "account_not_found":
+		status = http.StatusNotFound
+	case "account_has_telegram", "telegram_in_use", "telegram_wallet_busy":
+		status = http.StatusConflict
 	}
 	p2pFail(w, status, pe.Code, pe.Message)
 }
@@ -672,4 +676,43 @@ func (p *P2PService) CreateWallet(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusCreated
 	}
 	p2pWriteJSON(w, status, body)
+}
+
+// JoinTelegram: POST /api/v1/wallet/telegram {"account_id": "<app wallet>"},
+// signed like /api/v1/init (the Telegram credential names the user). Attaches
+// that Telegram user to the app wallet; if they already have a Telegram
+// wallet, its balance moves into the app wallet and it is retired (see
+// telegram.JoinTelegramWallet). Safe to repeat. Only when
+// api.p2p.app_wallets is on.
+func (p *P2PService) JoinTelegram(w http.ResponseWriter, r *http.Request) {
+	tg, _ := r.Context().Value(p2pTelegramCtxKey{}).(*tb.User)
+	if tg == nil {
+		p2pFail(w, http.StatusUnauthorized, "unauthorized", "Request could not be verified.")
+		return
+	}
+	if !p.readRate.allow("join:"+strconv.FormatInt(tg.ID, 10), time.Now()) {
+		p2pFail(w, http.StatusTooManyRequests, "rate_limited", "Too many requests. Wait a minute and try again.")
+		return
+	}
+	var req struct {
+		AccountID string `json:"account_id"`
+	}
+	if !decodeBody(w, r, &req) {
+		return
+	}
+	join, err := p.Bot.JoinTelegramWallet(tg, req.AccountID)
+	if err != nil {
+		p2pWriteErr(w, err)
+		return
+	}
+	var retired interface{}
+	if join.RetiredAccountID != "" {
+		retired = join.RetiredAccountID
+	}
+	p2pWriteJSON(w, http.StatusOK, map[string]interface{}{
+		"account_id":         telegram.AccountIDOf(join.Wallet),
+		"telegram_id":        telegram.TelegramIDOf(join.Wallet),
+		"moved_sats":         join.MovedSats,
+		"retired_account_id": retired,
+	})
 }

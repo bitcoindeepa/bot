@@ -124,12 +124,16 @@ func (s Service) UserTransactions(w http.ResponseWriter, r *http.Request) {
 	// Fetch internal transactions where the user is either sender or recipient.
 	// Both sources are read from the newest entry up to offset+limit, merged
 	// by time, and then the page is cut out.
-	// A Telegram wallet's rows are found by Telegram ID (rows from before
-	// account IDs have none); a wallet without Telegram's by account ID.
+	// Rows are found by account ID. A Telegram wallet's rows from before
+	// account IDs have none: those are found by its Telegram ID. An app wallet
+	// that Telegram was attached to later has no such rows; the Telegram ID's
+	// old rows belong to the retired Telegram wallet.
 	var internalTxs []telegram.Transaction
-	query := s.Bot.DB.Transactions.Where("from_id = ? OR to_id = ?", req.TelegramID, req.TelegramID)
-	if req.TelegramID <= 0 {
-		query = s.Bot.DB.Transactions.Where("from_account = ? OR to_account = ?", accountID, accountID)
+	query := s.Bot.DB.Transactions.Where("from_account = ? OR to_account = ?", accountID, accountID)
+	if req.TelegramID > 0 && accountID == telegram.TelegramAccountID(req.TelegramID) {
+		query = s.Bot.DB.Transactions.Where(
+			"from_account = ? OR to_account = ? OR ((from_account IS NULL OR from_account = '') AND from_id = ?) OR ((to_account IS NULL OR to_account = '') AND to_id = ?)",
+			accountID, accountID, req.TelegramID, req.TelegramID)
 	}
 	dbTx := query.
 		Order("time desc").
@@ -230,8 +234,15 @@ func historyAccount(telegramID int64, accountID string) string {
 // internalEntry is a history row as seen by the user with this Telegram ID
 // (0 for a wallet without Telegram) and account ID.
 func internalEntry(telegramID int64, accountID string, tx telegram.Transaction) UserTransactionData {
+	// By account ID; by Telegram ID only for rows from before account IDs.
+	// (A join's transfer is from the retired wallet, which had the same
+	// Telegram ID, to the app wallet: incoming.)
 	direction := "incoming"
-	if (telegramID > 0 && tx.FromId == telegramID) || (telegramID <= 0 && tx.FromAccount == accountID) {
+	if tx.FromAccount != "" || tx.ToAccount != "" {
+		if tx.FromAccount == accountID {
+			direction = "outgoing"
+		}
+	} else if telegramID > 0 && tx.FromId == telegramID {
 		direction = "outgoing"
 	}
 	status := "failed"
