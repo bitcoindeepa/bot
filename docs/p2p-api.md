@@ -206,6 +206,19 @@ message its owner: no receipts, and collect requests are paid in the app.
 `400 invalid_account_id` if `X-BDB-User` isn't an account ID; `503
 wallet_unavailable` if LNbits fails.
 
+### `POST /api/v1/wallet/telegram`
+Links the Telegram user of the login to a wallet from `POST /api/v1/wallet`.
+Only there when `api.p2p.app_wallets: true`. Signed and authenticated like
+`/api/v1/init` (the Telegram credential, no `X-BDB-User`), with body
+`{"account_id": "<the wallet's account ID>"}`. If the user already has a
+Telegram wallet, its whole balance moves into this one ("Joined your Telegram
+wallet") and it is retired. `200`
+`{"account_id", "telegram_id", "moved_sats", "retired_account_id"}`. Errors:
+`400 invalid_account_id`, `404 account_not_found`, `409 account_has_telegram`,
+`409 telegram_in_use`, `409 telegram_wallet_busy` (something is pending on the
+Telegram wallet), `503 wallet_unavailable`. Safe to retry. Details:
+[dca-backend-integration.md §6.1.2](dca-backend-integration.md).
+
 ### `GET /me`
 ```json
 {
@@ -303,8 +316,8 @@ same `payment_hash` as the transfer's row in `/api/v1/usertransactions`.
 | 401 | `bad_service_signature`: the DCA backend's P2P signature is missing, wrong, expired or replayed. A server bug, not a user error. |
 | 403 | `forbidden` (caller's IP not in `api.p2p.allowed_networks`), `sender_not_found` (no wallet yet: call `POST /api/v1/init`), `sender_not_allowed` |
 | 503 | `wallet_unavailable` (wallet creation failed; retry) |
-| 404 | `recipient_not_found`, `not_found` |
-| 409 | `idempotency_conflict`, `in_progress` |
+| 404 | `recipient_not_found`, `not_found`, `account_not_found` |
+| 409 | `idempotency_conflict`, `in_progress`, `account_has_telegram`, `telegram_in_use`, `telegram_wallet_busy` |
 | 429 | `rate_limited` |
 
 Insufficient balance and daily-limit failures come back as a transfer with

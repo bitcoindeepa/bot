@@ -55,7 +55,7 @@ Send it in lower case, in the `8-4-4-4-12` form (`X-BDB-User` in any other form 
 - Name it by `account_id` everywhere (`X-BDB-User`, `to_account_id`, `account_id` in §4.4, §4.5 and §4.7). Answers show `telegram_id: 0` and `username: ""`.
 - Balance, history, receiving, P2P sends (both ways), invoices and collect work as for any wallet.
 - The bot can't message the member: no receipts, and a collect request is paid in the app (there is no Pay button in a chat they don't have).
-- Linking Telegram to such a wallet later isn't supported yet.
+- **Linking Telegram later:** when the member opens the Mini App, call `POST /api/v1/wallet/telegram` (§6.1.2) with their Telegram login and this `account_id`. From then on the wallet has their `telegram_id` and its account ID stays the same: keep naming it by `account_id`. If they already had a Telegram wallet, its balance moves into this one and it is retired; its old account ID (the UUIDv5 above) no longer names any wallet. So for a Telegram user, don't assume `account_id = uuidv5(telegram_id)`: use the `account_id` that `init` or `me` returns.
 
 ### 1.2 The two keys
 
@@ -388,13 +388,13 @@ Errors use the P2P shape `{ "code", "message" }`:
 
 ## 5. Signing user-wallet calls (P2P key)
 
-Used for `/api/v1/init` and every `/api/v1/p2p/*` endpoint. Headers: `X-Timestamp`, `X-Nonce`, `X-Signature`, with the same rules as §3. There's **no** `X-Wallet-ID`.
+Used for `/api/v1/init`, `/api/v1/wallet`, `/api/v1/wallet/telegram` and every `/api/v1/p2p/*` endpoint. Headers: `X-Timestamp`, `X-Nonce`, `X-Signature`, with the same rules as §3. There's **no** `X-Wallet-ID`.
 
 **The Telegram login is checked once, at login.** After that, DCA BE's own session says who the user is:
 
 | Call | How the user is named | Signed text, first line | Signed text, seventh line |
 |---|---|---|---|
-| **Login:** `POST /api/v1/init` | The Telegram credential: `X-Telegram-Init-Data` or `X-Telegram-ID-Token` | `BDB-P2P-ED25519-V1` | SHA-256 of the credential |
+| **Login:** `POST /api/v1/init` (and `POST /api/v1/wallet/telegram`, §6.1.2) | The Telegram credential: `X-Telegram-Init-Data` or `X-Telegram-ID-Token` | `BDB-P2P-ED25519-V1` | SHA-256 of the credential |
 | **Every other call** (`/api/v1/p2p/*`) | `X-BDB-User: <telegram_id>` | `BDB-P2P-ED25519-V2` | The Telegram ID, exactly as in `X-BDB-User` |
 
 These are the same URLs. `…-V1` and `…-V2` only name the format of the signed text.
@@ -519,6 +519,43 @@ Signed like §5.2, with `X-BDB-User: <account ID>` and an empty body. Use a rand
 - At most 30 new wallets per minute (shared with §6.1); repeats per account share the read rate limit.
 - LNbits failing → `503 wallet_unavailable`; retry.
 
+### 6.1.2 `POST /api/v1/wallet/telegram` — link Telegram to a wallet without Telegram
+
+Off unless the bot has `api.p2p.app_wallets: true` (the route doesn't exist otherwise). Call it when a member who has a wallet from §6.1.1 opens the Mini App, so the bot chat (`/balance`, receipts, payment messages) uses that wallet.
+
+Signed **exactly like `/api/v1/init`** (§5.1, `BDB-P2P-ED25519-V1`, line 7 = SHA-256 of the credential): the Mini App `initData` in `X-Telegram-Init-Data` (a web-app ID token in `X-Telegram-ID-Token` is accepted too, as on `init`), no `X-BDB-User`. The bot checks the credential itself, with the same 1-hour limit. The Telegram user comes from the credential; the wallet from the body:
+
+```json
+{ "account_id": "0b7d0c1e-2f3a-4b5c-8d9e-0f1a2b3c4d5e" }
+```
+
+Unknown fields are refused (`400 invalid_json`). Safe to repeat.
+
+→ `200`:
+
+```json
+{ "account_id": "0b7d0c1e-2f3a-4b5c-8d9e-0f1a2b3c4d5e", "telegram_id": 111, "moved_sats": 50000, "retired_account_id": "5e687c9e-1a1f-5f4c-8f72-a92e9e6e07db" }
+```
+
+| Case | Answer |
+|---|---|
+| The member has no Telegram wallet | The wallet gets their Telegram ID, username and name. `200`, `moved_sats: 0`, `retired_account_id: null` |
+| The member has a Telegram wallet (from `/start` or `init`) and nothing is pending on it | Its **whole balance** moves into this wallet (one internal transfer, memo "Joined your Telegram wallet", in both histories). It is then **retired**: kept for the record, read-only, never found again by Telegram ID, username, account ID or Lightning address. `200` with the sats moved and its account ID in `retired_account_id` |
+| The wallet already has this Telegram user (a repeat) | `200`, `moved_sats: 0`, `retired_account_id: null` |
+| `account_id` missing, not lower-case, or a version-5 UUID (a Telegram wallet's) | `400 invalid_account_id` |
+| No wallet has this `account_id` | `404 account_not_found` |
+| The wallet is linked to another Telegram user | `409 account_has_telegram` |
+| This Telegram user is already linked to (or being moved into) another wallet | `409 telegram_in_use` |
+| The Telegram wallet has something pending (below) | `409 telegram_wallet_busy`; nothing moved. The `message` says what; retry once it's done |
+| Either wallet is banned, or the login is a bot account | `403 sender_not_allowed` |
+| LNbits failing (or a payment still settling) | `503 wallet_unavailable`; retry |
+
+**Pending** means: savings pots with sats in them (the member withdraws them first; the bot doesn't empty pots for them), active standing orders, a P2P send, invoice payment or collect still in progress, a send waiting for approval, an outgoing payment in flight, or an unexpired unpaid invoice (among the wallet's latest 100 LNbits payments).
+
+**Retries are safe.** Each transfer has a fixed ID and is recorded before it starts; a retry first asks LNbits how earlier ones ended, so it never pays twice. A `503` or a crash part-way leaves either nothing changed or the money already in the app wallet; the next call finishes the job, and its `moved_sats` counts every transfer of the link, also those an earlier attempt made. Once the link is done a repeat answers `moved_sats: 0`, `retired_account_id: null`.
+
+After a `200`: name the member by the same `account_id` as before (or their Telegram ID, which now finds this wallet). The member's daily P2P limit counts this wallet's sends from now on.
+
 ### 6.2 `GET /api/v1/p2p/me`
 
 ```json
@@ -575,16 +612,16 @@ Body: `{ "code": "…", "message": "…" }`. `message` is written for the user a
 
 | HTTP | `code` |
 |---|---|
-| 400 | `invalid_json`, `invalid_amount`, `amount_too_large`, `memo_too_long`, `invalid_idempotency_key`, `invalid_recipient`, `self_send`, `invalid_invoice`, `amountless_invoice`, `invoice_expired`, `invalid_referral_code`, `invalid_request` |
+| 400 | `invalid_json`, `invalid_amount`, `amount_too_large`, `memo_too_long`, `invalid_idempotency_key`, `invalid_recipient`, `self_send`, `invalid_invoice`, `amountless_invoice`, `invoice_expired`, `invalid_referral_code`, `invalid_request`, `invalid_account_id` |
 | 401 | `unauthorized`: on `init`, the Telegram login is missing, invalid, too old or sent twice. Elsewhere, `X-BDB-User` is missing or bad, or a Telegram credential was sent instead |
 | 401 | `bad_service_signature` (DCA BE's P2P signature is wrong, expired or replayed: a server bug) |
 | 401 | `login_required`: `X-BDB-User` sent to `init` |
 | 403 | `forbidden` (IP), `sender_not_found` (no wallet: call `/api/v1/init`), `sender_not_allowed` (banned) |
-| 404 | `recipient_not_found`, `not_found` |
-| 409 | `idempotency_conflict`, `in_progress`, `request_closed` |
+| 404 | `recipient_not_found`, `not_found`, `account_not_found` (§6.1.2) |
+| 409 | `idempotency_conflict`, `in_progress`, `request_closed`, `account_has_telegram`, `telegram_in_use`, `telegram_wallet_busy` (§6.1.2) |
 | 413 | `too_large` |
 | 429 | `rate_limited` |
-| 503 | `wallet_unavailable` (wallet creation failed; retry) |
+| 503 | `wallet_unavailable` (wallet creation or linking failed; retry) |
 
 ---
 
