@@ -180,7 +180,7 @@ func computeStats(db *telegram.Databases, start, end time.Time) (*StatsResponse,
 		{&resp.Users.Total, "", nil},
 		{&resp.Users.WithWallet, "wallet_id IS NOT NULL AND wallet_id <> ''", nil},
 		{&resp.Users.Telegram, "telegram_id > 0", nil},
-		{&resp.Users.AppWallets, "telegram_id IS NULL OR telegram_id <= 0", nil},
+		{&resp.Users.AppWallets, "(telegram_id IS NULL OR telegram_id <= 0) AND retired_at IS NULL", nil},
 		{&resp.Users.Banned, "banned = ?", []interface{}{true}},
 	}
 	for _, c := range counts {

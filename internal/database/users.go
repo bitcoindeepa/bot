@@ -12,6 +12,8 @@ func FindUser(database *gorm.DB, username string) (*lnbits.User, *gorm.DB) {
 	// now check for the user
 	user := &lnbits.User{}
 	// check if "username" is actually the user ID
+	// A retired wallet (joined into an app wallet) must not receive.
+	database = database.Where("retired_at IS NULL")
 	tx := database
 	if _, err := strconv.ParseInt(username, 10, 64); err == nil {
 		// asume it's anon_id

@@ -182,6 +182,8 @@ func startApiServer(bot *telegram.TipBot) {
 		if internal.Configuration.API.P2P.AppWallets {
 			// Wallets for accounts without Telegram (CeyPass sign-in).
 			s.AppendRoute(`/api/v1/wallet`, p2p.CreateWallet, http.MethodPost)
+			// Attach a Telegram user (from the login) to an app wallet.
+			s.AppendRoute(`/api/v1/wallet/telegram`, p2p.AuthNewUser(p2p.JoinTelegram), http.MethodPost)
 			log.Warnf("App wallets are on: POST /api/v1/wallet creates wallets without Telegram")
 		}
 		log.Infof("P2P API endpoints registered at /api/v1/p2p/*")

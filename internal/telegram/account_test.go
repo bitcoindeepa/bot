@@ -4,9 +4,11 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/LightningTipBot/LightningTipBot/internal/lnbits"
 	tb "gopkg.in/lightningtipbot/telebot.v3"
+	"gorm.io/gorm"
 )
 
 // The DCA backend works these out on its own, so they must never change.
@@ -87,6 +89,54 @@ func TestMigrateAccountIDs(t *testing.T) {
 	}
 	if u, err := bot.P2PResolve(TelegramAccountID(111)); err != nil || u.Telegram.ID != 111 {
 		t.Fatalf("P2PResolve by account ID: %v", err)
+	}
+}
+
+// A Telegram wallet keyed by its Telegram ID but with telegram_id unset is
+// still found by chat lookups after the migration.
+func TestBackfillTelegramIDs(t *testing.T) {
+	bot := p2pTestBot(t) // user 111
+	db := bot.DB.Users
+	now := time.Now()
+	for _, u := range []*lnbits.User{
+		{Name: "222", ID: "lnb-2", Wallet: &lnbits.Wallet{ID: "w2"}},                              // to fill
+		{Name: "333", ID: "lnb-3", Wallet: &lnbits.Wallet{ID: "w3"}, RetiredAt: &now},             // retired
+		{Name: "alice", ID: "lnb-4", Wallet: &lnbits.Wallet{ID: "w4"}},                            // not numeric
+		{Name: "444", ID: "lnb-5", Wallet: &lnbits.Wallet{ID: "w5"}},                              // 444 taken below
+		{Name: "app", ID: "lnb-6", Telegram: &tb.User{ID: 444}, Wallet: &lnbits.Wallet{ID: "w6"}}, // owns 444
+	} {
+		if err := db.Session(&gorm.Session{SkipHooks: true}).Create(u).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Telegram ID 0 instead of NULL counts as unset too.
+	if err := db.Exec("UPDATE users SET telegram_id = 0 WHERE name = '444'").Error; err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ { // idempotent
+		if err := migrateAccountIDs(db); err != nil {
+			t.Fatalf("run %d: %v", i, err)
+		}
+	}
+	tgID := func(name string) int64 {
+		var ids []*int64
+		db.Model(&lnbits.User{}).Where("name = ?", name).Pluck("telegram_id", &ids)
+		if len(ids) != 1 || ids[0] == nil {
+			return 0
+		}
+		return *ids[0]
+	}
+	if got := tgID("222"); got != 222 {
+		t.Fatalf("222: telegram_id = %d", got)
+	}
+	u, err := GetLnbitsUser(&tb.User{ID: 222}, *bot)
+	if err != nil || u.Name != "222" || u.AccountID != TelegramAccountID(222) {
+		t.Fatalf("lookup after backfill: %v %+v", err, u)
+	}
+	for name, want := range map[string]int64{"333": 0, "alice": 0, "444": 0, "app": 444, "111": 111} {
+		if got := tgID(name); got != want {
+			t.Errorf("%s: telegram_id = %d, want %d", name, got, want)
+		}
 	}
 }
 

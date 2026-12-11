@@ -33,8 +33,12 @@ type fakeLNbits struct {
 		msat   int64
 	}
 	newUsers    int
-	failWallets int    // fail this many wallet reads
-	renamedTo   string // the last name a wallet was given
+	failWallets int                         // fail this many wallet reads
+	renamedTo   string                      // the last name a wallet was given
+	paid        map[string]string           // payment hash → memo of its invoice, once paid
+	memos       map[string]string           // payment hash → memo, for open invoices
+	payments    map[string][]lnbits.Payment // extra payments listed per wallet key (e.g. pending ones)
+	failInfo    bool                        // balance reads fail
 }
 
 func (f *fakeLNbits) addWallet(adminKey, inKey string, sats int64) {
@@ -73,12 +77,29 @@ func (f *fakeLNbits) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		json.NewDecoder(r.Body).Decode(&body)
 		f.renamedTo = body.Name
 		w.Write([]byte(`{}`))
+	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/wallet" && f.failInfo:
+		w.WriteHeader(http.StatusBadGateway)
+		w.Write([]byte(`{"detail":"down"}`))
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/wallet":
 		json.NewEncoder(w).Encode(map[string]int64{"balance": f.balances[wallet]})
+	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/payments":
+		list := f.payments[wallet]
+		if list == nil {
+			list = []lnbits.Payment{}
+		}
+		json.NewEncoder(w).Encode(list)
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/payments/"):
+		if _, ok := f.paid[strings.TrimPrefix(r.URL.Path, "/api/v1/payments/")]; !ok {
+			w.WriteHeader(http.StatusNotFound)
+			w.Write([]byte(`{"detail":"Payment does not exist."}`))
+			return
+		}
+		json.NewEncoder(w).Encode(lnbits.LNbitsPayment{Paid: true, Preimage: "01"})
 	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/payments":
 		var body struct {
 			Out    bool   `json:"out"`
 			Amount int64  `json:"amount"`
+			Memo   string `json:"memo"`
 			Bolt11 string `json:"bolt11"`
 		}
 		json.NewDecoder(r.Body).Decode(&body)
@@ -90,6 +111,9 @@ func (f *fakeLNbits) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				wallet string
 				msat   int64
 			}{wallet, body.Amount * 1000}
+			if f.memos != nil {
+				f.memos[hash] = body.Memo
+			}
 			json.NewEncoder(w).Encode(lnbits.Invoice{PaymentHash: hash, PaymentRequest: "lnfake" + hash})
 			return
 		}
@@ -103,6 +127,9 @@ func (f *fakeLNbits) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.balances[wallet] -= inv.msat
 		f.balances[inv.wallet] += inv.msat
 		delete(f.invoices, hash)
+		if f.paid != nil {
+			f.paid[hash] = f.memos[hash]
+		}
 		json.NewEncoder(w).Encode(lnbits.Invoice{PaymentHash: hash})
 	default:
 		w.Write([]byte(`{"ok":true,"result":{"message_id":1,"chat":{"id":111}}}`))
@@ -141,7 +168,7 @@ func appWalletBot(t *testing.T) (*TipBot, *fakeLNbits) {
 	fake := &fakeLNbits{balances: map[string]int64{}, keyOf: map[string]string{}, invoices: map[string]struct {
 		wallet string
 		msat   int64
-	}{}}
+	}{}, paid: map[string]string{}, memos: map[string]string{}, payments: map[string][]lnbits.Payment{}}
 	fake.addWallet("adm-alice", "in-alice", 50000)
 	srv := httptest.NewServer(fake)
 	t.Cleanup(srv.Close)

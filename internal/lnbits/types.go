@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -54,7 +55,21 @@ type User struct {
 	// change when Telegram is attached to an app wallet. Not state_key: that
 	// column is the chat state.
 	LimitsKey string `json:"limits_key" gorm:"index"`
+
+	// RetiredAt is set when this Telegram wallet was joined into an app
+	// wallet (telegram.JoinTelegramWallet). A retired wallet is kept for the
+	// record only: its Telegram ID and username are cleared, so no lookup by
+	// Telegram finds it, it can't send or receive, and no save can bring it
+	// back (BeforeSave).
+	RetiredAt *time.Time `json:"retired_at,omitempty"`
+	// RetiredInto is the account ID of the wallet it was joined into.
+	RetiredInto string `json:"retired_into,omitempty"`
+	// RetiredTelegramID is the Telegram ID it had.
+	RetiredTelegramID int64 `json:"retired_telegram_id,omitempty"`
 }
+
+// Retired reports whether u is a retired wallet (see RetiredAt).
+func (u *User) Retired() bool { return u != nil && u.RetiredAt != nil }
 
 type Settings struct {
 	ID      string          `json:"id" gorm:"primarykey"`
@@ -231,10 +246,20 @@ type Invoice struct {
 	PaymentRequest string `json:"payment_request"`
 }
 
-// BeforeSave fills LimitsKey the first time a user is written: the decimal
-// Telegram ID for a Telegram wallet (as keys were before account IDs), the
-// account ID otherwise. A key that is already set is never changed.
+// ErrWalletRetired: a save would overwrite a retired wallet.
+var ErrWalletRetired = errors.New("lnbits: the wallet is retired")
+
+// ErrTelegramChanged: a save would give a wallet another Telegram user.
+var ErrTelegramChanged = errors.New("lnbits: the save would change the wallet's Telegram user")
+
+// BeforeSave checks the stored row first (keepStored), then fills LimitsKey
+// the first time a user is written: the decimal Telegram ID for a Telegram
+// wallet (as keys were before account IDs), the account ID otherwise. A key
+// that is already set is never changed.
 func (u *User) BeforeSave(tx *gorm.DB) error {
+	if err := u.keepStored(tx); err != nil {
+		return err
+	}
 	if u.LimitsKey != "" {
 		return nil
 	}
@@ -242,6 +267,44 @@ func (u *User) BeforeSave(tx *gorm.DB) error {
 		u.LimitsKey = strconv.FormatInt(u.Telegram.ID, 10)
 	} else if u.AccountID != "" {
 		u.LimitsKey = u.AccountID
+	}
+	return nil
+}
+
+// keepStored stops a save of a stale copy from undoing a Telegram join.
+// Most code saves a whole user it loaded earlier (UpdateUserRecord,
+// GetUserBalance), so a copy loaded before the join would otherwise
+// un-retire the old wallet or detach Telegram from the app wallet.
+//   - A retired row is never overwritten.
+//   - A row that has a Telegram user keeps it: a copy without one (loaded
+//     before Telegram was attached) gets the stored one; a copy with another
+//     Telegram ID is refused.
+//
+// It reads the row inside the save's own transaction. SELECT * keeps it
+// working on old databases whose columns are not migrated yet.
+func (u *User) keepStored(tx *gorm.DB) error {
+	if u.Name == "" {
+		return nil
+	}
+	var stored User
+	res := tx.Session(&gorm.Session{NewDB: true}).Where("name = ?", u.Name).Limit(1).Find(&stored)
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return nil
+	}
+	if stored.Retired() {
+		return ErrWalletRetired
+	}
+	if stored.Telegram == nil || stored.Telegram.ID <= 0 {
+		return nil
+	}
+	switch {
+	case u.Telegram == nil || u.Telegram.ID <= 0:
+		u.Telegram = stored.Telegram
+	case u.Telegram.ID != stored.Telegram.ID:
+		return ErrTelegramChanged
 	}
 	return nil
 }

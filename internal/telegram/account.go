@@ -42,6 +42,10 @@ func ParseAccountID(s string) (string, bool) {
 	return s, true
 }
 
+// isTelegramAccountID reports whether id (canonical) is a version-5 UUID,
+// the kind TelegramAccountID makes. App wallets never have one.
+func isTelegramAccountID(id string) bool { return len(id) == 36 && id[14] == '5' }
+
 // setAccountID gives user its account ID if it has none yet.
 func setAccountID(user *lnbits.User) {
 	if user.AccountID == "" && HasTelegram(user) {
@@ -59,8 +63,10 @@ func GetUserByAccountID(accountID string, bot TipBot) (*lnbits.User, error) {
 	// Two rows can share an account ID only if old data has two rows for one
 	// Telegram user (then the unique index couldn't be built). Never pick one
 	// of them: refuse, so money can't move on the wrong row.
+	// A retired wallet (joined into an app wallet) keeps its account ID for
+	// the record but is never found by it: nothing may pay into it.
 	var users []lnbits.User
-	tx := bot.DB.Users.Where("account_id = ?", id).Limit(2).Find(&users)
+	tx := bot.DB.Users.Where("account_id = ? AND retired_at IS NULL", id).Limit(2).Find(&users)
 	if tx.Error != nil {
 		return nil, tx.Error
 	}
@@ -90,16 +96,24 @@ func GetUserByRef(ref string, bot TipBot) (*lnbits.User, error) {
 	return GetUserByTelegramID(n, bot)
 }
 
-const accountIDIndex = "idx_users_account_id"
+const (
+	accountIDIndex  = "idx_users_account_id"
+	telegramIDIndex = "idx_users_telegram_id"
+)
 
 // migrateAccountIDs gives every Telegram wallet without one its account ID,
 // then indexes the column. It runs on every start; once all rows have an ID
 // it only runs the one query.
 func migrateAccountIDs(db *gorm.DB) error {
-	if !db.Migrator().HasColumn(&lnbits.User{}, "account_id") || !db.Migrator().HasColumn(&lnbits.User{}, "limits_key") {
+	m := db.Migrator()
+	if !m.HasColumn(&lnbits.User{}, "account_id") || !m.HasColumn(&lnbits.User{}, "limits_key") || !m.HasColumn(&lnbits.User{}, "retired_at") {
 		if err := db.AutoMigrate(&lnbits.User{}); err != nil {
 			return err
 		}
+	}
+	// Before the account IDs, so a backfilled wallet gets one too.
+	if err := backfillTelegramIDs(db); err != nil {
+		return err
 	}
 	type row struct {
 		Name       string
@@ -137,6 +151,10 @@ func migrateAccountIDs(db *gorm.DB) error {
 	if err := db.Exec("UPDATE users SET limits_key = account_id WHERE (limits_key IS NULL OR limits_key = '') AND account_id IS NOT NULL AND account_id <> ''").Error; err != nil {
 		return err
 	}
+	// Chat lookups find a wallet by its Telegram ID (GetLnbitsUser).
+	if err := db.Exec("CREATE INDEX IF NOT EXISTS " + telegramIDIndex + " ON users(telegram_id)").Error; err != nil {
+		return err
+	}
 	// Unique, but only over rows that have one. If old data has two rows for
 	// one Telegram user the unique index can't be built: fall back to a plain
 	// index so lookups stay fast, and say so loudly.
@@ -146,6 +164,54 @@ func migrateAccountIDs(db *gorm.DB) error {
 		logDuplicateAccountIDs(db)
 		return db.Exec("CREATE INDEX IF NOT EXISTS " + accountIDIndex + "_plain ON users(account_id)").Error
 	}
+	return nil
+}
+
+// backfillTelegramIDs sets telegram_id on Telegram wallets that only have it
+// in their name (the old key), since chat lookups now go by telegram_id
+// (GetLnbitsUser). Retired wallets are left alone, and so is a wallet whose
+// name is already another row's telegram_id. Once done it finds nothing.
+func backfillTelegramIDs(db *gorm.DB) error {
+	var names []string
+	err := db.Model(&lnbits.User{}).
+		Where("(telegram_id IS NULL OR telegram_id = 0) AND retired_at IS NULL").
+		Where("name <> '' AND name NOT GLOB '*[^0-9]*'").
+		Pluck("name", &names).Error
+	if err != nil || len(names) == 0 {
+		return err
+	}
+	filled, skipped := 0, 0
+	err = db.Transaction(func(tx *gorm.DB) error {
+		for _, name := range names {
+			id, err := strconv.ParseInt(name, 10, 64)
+			if err != nil || id <= 0 {
+				skipped++
+				continue
+			}
+			var taken int64
+			if err := tx.Model(&lnbits.User{}).Where("telegram_id = ?", id).Count(&taken).Error; err != nil {
+				return err
+			}
+			if taken > 0 {
+				log.Warnf("[backfillTelegramIDs] Skipping wallet %s: Telegram ID %d is already on another wallet", name, id)
+				skipped++
+				continue
+			}
+			// UpdateColumn: no hooks and no updated_at change.
+			res := tx.Model(&lnbits.User{}).
+				Where("name = ? AND (telegram_id IS NULL OR telegram_id = 0) AND retired_at IS NULL", name).
+				UpdateColumn("telegram_id", id)
+			if res.Error != nil {
+				return res.Error
+			}
+			filled += int(res.RowsAffected)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	log.Infof("[backfillTelegramIDs] Set the Telegram ID of %d wallet(s) from their name, skipped %d", filled, skipped)
 	return nil
 }
 
