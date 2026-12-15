@@ -3,6 +3,7 @@ package telegram
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	stderrors "errors"
 	"fmt"
 	"runtime/debug"
@@ -178,7 +179,7 @@ func p2pEligible(u *lnbits.User) string {
 		return "has no wallet"
 	case !u.Initialized:
 		return "has not started the bot yet"
-	case u.Banned || strings.HasPrefix(u.Wallet.Adminkey, "banned_"):
+	case Banned(u):
 		return "cannot use the wallet"
 	}
 	return ""
@@ -583,16 +584,15 @@ func (bot *TipBot) p2pSendInternal(from *lnbits.User, t *P2PTransfer) {
 	if bot.ErrorLogger != nil {
 		bot.ErrorLogger.LogTransactionError(err, txType, t.Amount, from.Telegram, to.Telegram)
 	}
-	if tx.Invoice.PaymentHash == "" {
-		// Failed before paying: the recipient's invoice was never created.
-		bot.p2pEnd(t, P2PFailed, "The transfer failed. Nothing was sent.", nil)
+	if tx.Invoice.PaymentHash != "" {
+		t.InternalPaymentHash = tx.Invoice.PaymentHash
+	}
+	if stderrors.Is(err, ErrSendUnresolved) {
+		// It may have gone through. P2PRefresh finds out later.
+		bot.p2pMarkInFlight(from, t)
 		return
 	}
-	// Pay was attempted. It can report an error after the transfer went
-	// through (a timeout, a 5xx, or a failed balance read afterwards), so ask
-	// lnbits what happened before telling the user anything.
-	t.InternalPaymentHash = tx.Invoice.PaymentHash
-	bot.p2pCheckPayment(from, t, true)
+	bot.p2pEnd(t, P2PFailed, "The transfer failed. Nothing was sent.", nil)
 }
 
 // p2pNotifyInternal tells both sides about a completed internal send.
@@ -649,6 +649,9 @@ func (bot *TipBot) p2pPayInvoice(from *lnbits.User, t *P2PTransfer) {
 // p2pApplySettlement records a payment's outcome and tells the sender. A
 // pending or unknown outcome moves the transfer to in_flight.
 func (bot *TipBot) p2pApplySettlement(from *lnbits.User, t *P2PTransfer, s lnbits.PaymentSettlement) {
+	if t.Kind == P2PKindInternal && (s.State == lnbits.PaymentStateSettled || s.State == lnbits.PaymentStateFailed) {
+		bot.recordSendOutcome(t.InternalPaymentHash, s.State == lnbits.PaymentStateSettled)
+	}
 	switch s.State {
 	case lnbits.PaymentStateSettled:
 		ended := bot.p2pEnd(t, P2PCompleted, "", func(t *P2PTransfer) { t.Fee, t.Preimage = s.Fee, s.Preimage })
@@ -675,8 +678,8 @@ func (bot *TipBot) p2pApplySettlement(from *lnbits.User, t *P2PTransfer, s lnbit
 
 // p2pCheckPayment looks the transfer's payment up in lnbits once and applies
 // the result. notFoundFails says a missing payment means nothing was paid:
-// true when Pay is known to have finished (it errored, or the bot restarted
-// long after it began), since lnbits keeps a row for every payment it starts.
+// true once Pay was called long enough ago (payNotFoundGrace), since lnbits
+// keeps a row for every payment it starts.
 func (bot *TipBot) p2pCheckPayment(from *lnbits.User, t *P2PTransfer, notFoundFails bool) {
 	s, found, err := bot.Client.PriorPayment(*from.Wallet, t.settlementHash())
 	switch {
@@ -743,7 +746,8 @@ func (bot *TipBot) P2PRefresh(t *P2PTransfer) {
 		}
 		return
 	}
-	bot.p2pCheckPayment(from, t, stuck || t.Kind == P2PKindInternal)
+	old := time.Since(t.UpdatedAt) > payNotFoundGrace
+	bot.p2pCheckPayment(from, t, old && (stuck || t.Kind == P2PKindInternal))
 }
 
 // p2pExpire expires an unconfirmed transfer unless it was already confirmed
@@ -759,52 +763,97 @@ func (bot *TipBot) p2pExpire(t *P2PTransfer) bool {
 // caller (an overlapping poll, a retry) gets false and t reloaded from the
 // store. Unless the transfer completed, the daily counters are given back and
 // its invoice lock is released. set, if given, records extra fields.
+//
+// Everything happens in one Bunt transaction, so stopping halfway leaves the
+// transfer as it was. Before that was so, a stop between the claim and the save
+// left a claimed transfer that never ended; such a one can be ended again, but
+// its counters were already given back.
 func (bot *TipBot) p2pEnd(t *P2PTransfer, status, msg string, set func(*P2PTransfer)) bool {
-	ok, err := bot.Bunt.ClaimOnce(p2pEndKey(t.ID), p2pRecordTTL)
-	if err != nil || !ok {
+	var ended *P2PTransfer
+	err := bot.Bunt.Update(func(tx *buntdb.Tx) error {
+		ended = nil
+		next := &P2PTransfer{Base: storage.New(storage.ID(t.ID))}
+		stored := true
+		if raw, err := tx.Get(t.ID); err == nil {
+			if err := json.Unmarshal([]byte(raw), next); err != nil {
+				return err
+			}
+		} else if err != buntdb.ErrNotFound {
+			return err
+		} else {
+			stored = false
+			cp, base := *t, *t.Base
+			cp.Base = &base
+			next = &cp
+		}
+		refund := true
+		if _, err := tx.Get(p2pEndKey(t.ID)); err == nil {
+			if !stored || p2pFinal(next.Status) || time.Since(next.UpdatedAt) < p2pStaleAfter {
+				return nil // another caller ended it
+			}
+			refund = false
+		} else if err != buntdb.ErrNotFound {
+			return err
+		}
+		if _, _, err := tx.Set(p2pEndKey(t.ID), time.Now().UTC().Format(time.RFC3339), &buntdb.SetOptions{Expires: true, TTL: p2pRecordTTL}); err != nil {
+			return err
+		}
+		// Keep anything this copy recorded that may not have been saved.
+		if t.DailyCounted && !next.DailyCounted {
+			next.DailyCounted, next.DailyKey = true, t.DailyKey
+		}
+		if next.UnconfirmedKey == "" {
+			next.UnconfirmedKey = t.UnconfirmedKey
+		}
+		if next.InternalPaymentHash == "" {
+			next.InternalPaymentHash = t.InternalPaymentHash
+		}
+		if set != nil {
+			set(next)
+		}
+		if status != P2PCompleted {
+			if next.DailyCounted && refund {
+				if _, _, err := storage.AddWithinLimitTx(tx, next.DailyKey, -next.Amount, 0, 48*time.Hour); err != nil {
+					return err
+				}
+			}
+			if next.UnconfirmedKey != "" && refund {
+				if _, _, err := storage.AddWithinLimitTx(tx, next.UnconfirmedKey, -next.Amount, 0, 48*time.Hour); err != nil {
+					return err
+				}
+			}
+			next.DailyCounted, next.UnconfirmedKey = false, ""
+			if next.Kind == P2PKindInvoice {
+				lock := p2pInvoiceLock(next.PaymentHash)
+				if holder, err := tx.Get(lock); err == nil && holder == next.ID {
+					if _, err := tx.Delete(lock); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		next.Status, next.Error, next.Active = status, msg, false
+		b, err := json.Marshal(next)
+		if err != nil {
+			return err
+		}
+		if _, _, err := tx.Set(next.ID, string(b), &buntdb.SetOptions{Expires: true, TTL: p2pRecordTTL}); err != nil {
+			return err
+		}
+		ended = next
+		return nil
+	})
+	if err != nil {
+		log.Errorf("[p2p] Could not save the end of transfer %s (%s): %v", t.ID, status, err)
+		ended = nil
+	}
+	if ended == nil {
 		if fresh, err := bot.P2PGet(t.ID); err == nil {
 			*t = *fresh
 		}
 		return false
 	}
-	if fresh, err := bot.P2PGet(t.ID); err == nil {
-		// Work on the stored copy, keeping anything this copy recorded that
-		// may not have been saved.
-		if t.DailyCounted && !fresh.DailyCounted {
-			fresh.DailyCounted, fresh.DailyKey = true, t.DailyKey
-		}
-		if fresh.UnconfirmedKey == "" {
-			fresh.UnconfirmedKey = t.UnconfirmedKey
-		}
-		if fresh.InternalPaymentHash == "" {
-			fresh.InternalPaymentHash = t.InternalPaymentHash
-		}
-		*t = *fresh
-	}
-	if set != nil {
-		set(t)
-	}
-	if status != P2PCompleted {
-		if t.DailyCounted {
-			if _, _, err := bot.Bunt.AddWithinLimit(t.DailyKey, -t.Amount, 0, 48*time.Hour); err != nil {
-				log.Errorf("[p2p] Could not refund daily limit for %s: %v", t.ID, err)
-			}
-			t.DailyCounted = false
-		}
-		if t.UnconfirmedKey != "" {
-			if _, _, err := bot.Bunt.AddWithinLimit(t.UnconfirmedKey, -t.Amount, 0, 48*time.Hour); err != nil {
-				log.Errorf("[p2p] Could not refund unconfirmed allowance for %s: %v", t.ID, err)
-			}
-			t.UnconfirmedKey = ""
-		}
-		if t.Kind == P2PKindInvoice {
-			bot.Bunt.DeleteIfValue(p2pInvoiceLock(t.PaymentHash), t.ID)
-		}
-	}
-	t.Status, t.Error, t.Active = status, msg, false
-	if err := bot.Bunt.SetWithTTL(t, p2pRecordTTL); err != nil {
-		log.Errorf("[p2p] Could not save transfer %s: %v", t.ID, err)
-	}
+	*t = *ended
 	return true
 }
 

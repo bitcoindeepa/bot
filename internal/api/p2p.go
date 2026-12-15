@@ -19,6 +19,7 @@ import (
 	"github.com/gorilla/mux"
 	log "github.com/sirupsen/logrus"
 	tb "gopkg.in/lightningtipbot/telebot.v3"
+	"gorm.io/gorm"
 )
 
 // InitDataHeader carries Telegram.WebApp.initData, unchanged, on P2P calls
@@ -571,7 +572,7 @@ func (p *P2PService) meBody(sender *lnbits.User) (map[string]interface{}, error)
 		remaining = 0
 	}
 	return map[string]interface{}{
-		"telegram_id": telegram.TelegramIDOf(sender), "account_id": telegram.AccountIDOf(sender),
+		"telegram_id": telegram.TelegramIDOf(sender), "account_id": telegram.AccountIDOf(sender), "kind": telegram.WalletKind(sender),
 		"username": telegram.TelegramUsernameOf(sender), "name": telegram.DisplayName(sender.Telegram),
 		"balance": balance, "balance_lkr": thirdparty.FormatSatsWithLKR(balance),
 		"limits": map[string]int64{
@@ -605,9 +606,15 @@ func (p *P2PService) Init(w http.ResponseWriter, r *http.Request) {
 	if r.ContentLength != 0 && !decodeBody(w, r, &req) {
 		return
 	}
+	if err := telegram.ValidateP2PInit(tg, req.ReferralCode); err != nil {
+		p2pWriteErr(w, err)
+		return
+	}
 	unlock := p.creating.lock("tg:" + strconv.FormatInt(tg.ID, 10))
 	defer unlock()
-	if _, err := p.Bot.P2PSender(tg.ID); err != nil && !p.newWallets.allow("all", time.Now()) {
+	// Only a user without a wallet takes a slot of the shared budget: a banned
+	// user calling this in a loop must not keep new users out.
+	if _, err := telegram.GetUserByTelegramID(tg.ID, *p.Bot); errors.Is(err, gorm.ErrRecordNotFound) && !p.newWallets.allow("all", time.Now()) {
 		p2pFail(w, http.StatusTooManyRequests, "rate_limited", "Too many new wallets right now. Try again in a minute.")
 		return
 	}
@@ -639,7 +646,7 @@ func (p *P2PService) CreateWallet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	accountID, ok := telegram.ParseAccountID(ref)
-	if !ok {
+	if !ok || !telegram.ValidAppAccountID(accountID) {
 		p2pFail(w, http.StatusBadRequest, "invalid_account_id", "X-BDB-User must be the account ID.")
 		return
 	}

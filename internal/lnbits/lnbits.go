@@ -1,9 +1,12 @@
 package lnbits
 
 import (
+	"errors"
 	"fmt"
+	"net/url"
 
 	"github.com/imroc/req"
+	log "github.com/sirupsen/logrus"
 )
 
 // parseLNbitsError extracts a meaningful error from an LNbits HTTP response.
@@ -74,19 +77,16 @@ func (c *Client) GetUser(userId string) (user User, err error) {
 func (c *Client) CreateUserWithInitialWallet(userName, walletName, adminId string, email string) (wal User, err error) {
 	// email is deliberately not sent: the bot passes a telegram handle here,
 	// which lnbits 1.x rejects via is_valid_email_address.
-	resp, err := c.httpClient().Post(c.url+"/users/api/v1/user", c.adminHeader, req.BodyJSON(struct {
-		UserName string `json:"username"`
-	}{userName}))
+	wal, err = c.createUser(userName)
 	if err != nil {
-		return
-	}
-
-	if resp.Response().StatusCode >= 300 {
-		err = parseLNbitsError(resp)
-		return
-	}
-	if err = resp.ToJSON(&wal); err != nil {
-		return
+		// LNbits may have made the user although its answer was lost, now or
+		// on an earlier try ("Username already exists."): carry on with it.
+		existing, found, ferr := c.findOwnUser(userName)
+		if ferr != nil || !found {
+			return User{}, err
+		}
+		log.Warnf("[lnbits] Using the existing user %s of %s after: %v", existing.ID, userName, err)
+		wal, err = existing, nil
 	}
 
 	wallets, err := c.Wallets(wal)
@@ -105,6 +105,64 @@ func (c *Client) CreateUserWithInitialWallet(userName, walletName, adminId strin
 	// the bot stores is the username it asked for.
 	wal.Name = userName
 	return
+}
+
+// ownUserMark is the external_id of users the bot creates. Only an LNbits admin
+// can set one, so it tells the bot's own users from an account somebody else
+// registered under the same username, whose keys they would hold.
+func ownUserMark(userName string) string { return "bitcoindeepa-bot:" + userName }
+
+// createUser asks LNbits for a new user.
+func (c *Client) createUser(userName string) (u User, err error) {
+	resp, err := c.httpClient().Post(c.url+"/users/api/v1/user", c.adminHeader, req.BodyJSON(struct {
+		UserName   string `json:"username"`
+		ExternalID string `json:"external_id"`
+	}{userName, ownUserMark(userName)}))
+	if err != nil {
+		return u, err
+	}
+	if resp.Response().StatusCode >= 300 {
+		return u, parseLNbitsError(resp)
+	}
+	if err = resp.ToJSON(&u); err != nil {
+		return u, err
+	}
+	if u.ID == "" {
+		return u, errors.New("lnbits returned a new user without an id")
+	}
+	return u, nil
+}
+
+// findOwnUser looks up the user the bot created as userName.
+func (c *Client) findOwnUser(userName string) (u User, found bool, err error) {
+	resp, err := c.httpClient().Get(c.url+"/users/api/v1/user?limit=2&username="+url.QueryEscape(userName), c.adminHeader, nil)
+	if err != nil {
+		return u, false, err
+	}
+	if resp.Response().StatusCode >= 300 {
+		return u, false, parseLNbitsError(resp)
+	}
+	var page struct {
+		Data []struct {
+			ID         string `json:"id"`
+			UserName   string `json:"username"`
+			ExternalID string `json:"external_id"`
+		} `json:"data"`
+	}
+	if err = resp.ToJSON(&page); err != nil {
+		return u, false, err
+	}
+	for _, a := range page.Data {
+		if a.UserName != userName || a.ID == "" {
+			continue
+		}
+		if a.ExternalID != ownUserMark(userName) {
+			log.Errorf("[lnbits] User %s already has the username %s but was not created by this bot version; not using it. An admin has to check it.", a.ID, userName)
+			continue
+		}
+		return User{ID: a.ID, Name: userName}, true, nil
+	}
+	return u, false, nil
 }
 
 // RenameWallet sets a wallet's name (see renameWallet).
