@@ -30,6 +30,13 @@ const (
 	// responseWriteMargin is held back from ServerWriteTimeout so there is
 	// always room to serialise and flush the response.
 	responseWriteMargin = 10 * time.Second
+
+	// maxRequestBody caps every request body. The signed endpoints have their
+	// own, smaller limits; this one covers the rest.
+	maxRequestBody = 1 << 20
+
+	// readHeaderTimeout limits how long a client may take to send its headers.
+	readHeaderTimeout = 10 * time.Second
 )
 
 func NewServer(address string) *Server {
@@ -38,12 +45,14 @@ func NewServer(address string) *Server {
 		// Good practice: enforce timeouts for servers you create!
 		WriteTimeout: ServerWriteTimeout,
 		ReadTimeout:  ServerWriteTimeout,
+
+		ReadHeaderTimeout: readHeaderTimeout,
 	}
 	apiServer := &Server{
 		httpServer: srv,
 	}
 	apiServer.router = mux.NewRouter()
-	apiServer.httpServer.Handler = apiServer.router
+	apiServer.httpServer.Handler = http.MaxBytesHandler(apiServer.router, maxRequestBody)
 	return apiServer
 }
 

@@ -32,6 +32,7 @@ type fakeLNbits struct {
 		wallet string
 		msat   int64
 	}
+	paid        map[string]string // payment hash → payer's wallet key
 	newUsers    int
 	failWallets int    // fail this many wallet reads
 	renamedTo   string // the last name a wallet was given
@@ -103,7 +104,18 @@ func (f *fakeLNbits) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.balances[wallet] -= inv.msat
 		f.balances[inv.wallet] += inv.msat
 		delete(f.invoices, hash)
+		if f.paid == nil {
+			f.paid = map[string]string{}
+		}
+		f.paid[hash] = wallet
 		json.NewEncoder(w).Encode(lnbits.Invoice{PaymentHash: hash})
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/payments/"):
+		if f.paid[strings.TrimPrefix(r.URL.Path, "/api/v1/payments/")] != wallet {
+			w.WriteHeader(http.StatusNotFound)
+			w.Write([]byte(`{"detail":"Payment does not exist."}`))
+			return
+		}
+		w.Write([]byte(`{"paid":true,"preimage":"6f1a2b"}`))
 	default:
 		w.Write([]byte(`{"ok":true,"result":{"message_id":1,"chat":{"id":111}}}`))
 	}

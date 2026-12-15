@@ -32,6 +32,13 @@ func lnbitsAppUsername(accountID string) string {
 	return "a" + strings.ReplaceAll(accountID, "-", "")[:19]
 }
 
+// ValidAppAccountID reports whether an account without Telegram can have this ID:
+// canonical, and not a version-5 UUID.
+func ValidAppAccountID(accountID string) bool {
+	id, ok := ParseAccountID(accountID)
+	return ok && id == accountID && id[14] != '5'
+}
+
 // CreateAppWallet creates the wallet of an account without Telegram, or
 // returns the one it already has (created is then false). accountID must be a
 // canonical account ID and not a version-5 UUID: those are Telegram wallets'
@@ -41,8 +48,8 @@ func lnbitsAppUsername(accountID string) string {
 // so a create that failed after that resumes with the same LNbits user
 // instead of asking LNbits for a second one with the same username.
 func (bot *TipBot) CreateAppWallet(accountID string) (u *lnbits.User, created bool, err error) {
-	id, ok := ParseAccountID(accountID)
-	if !ok || id != accountID || id[14] == '5' {
+	id := accountID
+	if !ValidAppAccountID(id) {
 		return nil, false, p2pErr("invalid_account_id", "account_id must be a lower-case UUID, not version 5.")
 	}
 	unavailable := p2pErr("wallet_unavailable", "Could not create the wallet. Try again.")

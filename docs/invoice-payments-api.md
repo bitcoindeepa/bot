@@ -202,6 +202,8 @@ The `{transaction_id}` is the ID from the `202` response `message`.
 | `rejected`  | Operator declined the payment |
 | `expired`   | Not approved within the 24‑hour window, or before the invoice expired |
 
+An unknown `{transaction_id}`, or one of another wallet, answers `404`. A `500` means it could not be read: ask again, and don't take it as "not sent".
+
 Poll at a modest interval (e.g. every 5–15s). Transactions awaiting approval expire after **24 hours**, or when the invoice expires if that is sooner.
 
 If the operator approves but the balance is too low (or cannot be checked), nothing is sent and the request stays `pending`. The operator can top up and approve again, or cancel.

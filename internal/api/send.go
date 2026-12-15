@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/LightningTipBot/LightningTipBot/internal"
+	"github.com/LightningTipBot/LightningTipBot/internal/database"
 	"github.com/LightningTipBot/LightningTipBot/internal/lnbits"
 	"github.com/LightningTipBot/LightningTipBot/internal/netutil"
 	"github.com/LightningTipBot/LightningTipBot/internal/str"
@@ -21,6 +23,7 @@ import (
 	decodepay "github.com/fiatjaf/ln-decodepay"
 	"github.com/gorilla/mux"
 	log "github.com/sirupsen/logrus"
+	"github.com/tidwall/buntdb"
 )
 
 // SendRequest represents the JSON request for the send API
@@ -167,6 +170,24 @@ func (s Service) Send(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Clean usernames (remove @ if present)
+	toIdentifier := strings.TrimPrefix(req.To, "@")
+
+	// Get the sender user
+	fromUser, err := telegram.GetUserByTelegramUsername(fromUsername, *s.Bot)
+	if err != nil {
+		log.Errorf("[api/send] Could not find sender user %s: %v", fromUsername, err)
+		RespondError(w, senderLookupFailure(fromUsername, err))
+		return
+	}
+	if telegram.Banned(fromUser) {
+		log.Warnf("[api/send] Sender %s is banned", fromUsername)
+		RespondError(w, fmt.Sprintf("Sender '@%s' cannot send payments", fromUsername))
+		return
+	}
+
+	// The memo is the caller's idempotency key.
+	var waiting *PendingTransaction
 	if req.Memo != "" {
 		memoLockKey := fmt.Sprintf("api_send_memo_%s", req.Memo)
 
@@ -179,35 +200,29 @@ func (s Service) Send(w http.ResponseWriter, r *http.Request) {
 		// Unlock when done
 		defer s.MemoCache.Delete(memoLockKey)
 
-		// Check if transaction with this memo already exists in database
-		// We search for the memo in the transaction memo field
-		// The stored memo format is: "💸 API Send from @User to @User. Memo: <req.Memo>"
-		// So we search for the suffix "Memo: <req.Memo>"
-		var count int64
-		memoSearch := fmt.Sprintf("%%Memo: %s", req.Memo)
-		err := s.Bot.DB.Transactions.Model(&telegram.Transaction{}).Where("memo LIKE ? AND success = ?", memoSearch, true).Count(&count).Error
+		// Has this wallet already sent, or maybe sent, a transfer with this memo?
+		state, hash, err := s.Bot.FindAPISend(fromUser, req.Memo)
 		if err != nil {
 			log.Errorf("[api/send] Database error checking for duplicate memo: %v", err)
-			// Continue but log error - fail open or closed? Let's fail closed for safety
 			RespondError(w, "Internal server error checking transaction history")
 			return
 		}
-		if count > 0 {
+		switch state {
+		case telegram.SendCompleted:
 			log.Warnf("[api/send] Transaction with memo '%s' already completed", req.Memo)
 			RespondError(w, fmt.Sprintf("Transaction with memo '%s' already completed", req.Memo))
 			return
+		case telegram.SendUnresolved:
+			log.Warnf("[api/send] An earlier transaction with memo '%s' is unresolved; not sending again", req.Memo)
+			writeSendUnresolved(w, &req, fromUsername, toIdentifier, hash)
+			return
 		}
-	}
-
-	// Clean usernames (remove @ if present)
-	toIdentifier := strings.TrimPrefix(req.To, "@")
-
-	// Get the sender user
-	fromUser, err := telegram.GetUserByTelegramUsername(fromUsername, *s.Bot)
-	if err != nil {
-		log.Errorf("[api/send] Could not find sender user %s: %v", fromUsername, err)
-		RespondError(w, fmt.Sprintf("Sender '@%s' not found or has no wallet", fromUsername))
-		return
+		// Or is one waiting for approval?
+		if waiting, err = FindPendingMemoApproval(s.Bot, fromUser, req.Memo); err != nil {
+			log.Errorf("[api/send] Could not check memo '%s' for an outstanding approval: %v", req.Memo, err)
+			RespondError(w, "Failed to create pending transaction")
+			return
+		}
 	}
 
 	// Check sender's available balance (wallet balance - pot balance) and
@@ -283,6 +298,10 @@ func (s Service) Send(w http.ResponseWriter, r *http.Request) {
 	} else {
 		// It's a Telegram username
 		toUser, err = telegram.GetUserByTelegramUsername(toIdentifier, *s.Bot)
+		if errors.Is(err, database.ErrAmbiguousUsername) {
+			RespondError(w, fmt.Sprintf("Username '@%s' matches more than one wallet. Nothing was sent; use the Telegram ID or account ID.", toIdentifier))
+			return
+		}
 		if err != nil {
 			log.Errorf("[api/send] Could not find recipient user %s: %v", toIdentifier, err)
 			RespondError(w, fmt.Sprintf("Recipient '@%s' not found or has no wallet", toIdentifier))
@@ -294,6 +313,25 @@ func (s Service) Send(w http.ResponseWriter, r *http.Request) {
 	// Check if trying to send to self
 	if fromUser.ID == toUser.ID {
 		RespondError(w, "Cannot send to yourself")
+		return
+	}
+
+	if telegram.Banned(toUser) {
+		// The same answer as for an unknown user, like P2PResolve.
+		log.Warnf("[api/send] Recipient %s is banned", toIdentifier)
+		RespondError(w, fmt.Sprintf("Recipient '%s' not found or has no wallet", toIdentifier))
+		return
+	}
+
+	// This memo already has an approval request: answer with that one instead
+	// of asking for (or sending) a second payment.
+	if waiting != nil {
+		if waiting.Amount != req.Amount || waiting.ToAccountID != telegram.AccountIDOf(toUser) {
+			RespondError(w, fmt.Sprintf("Memo '%s' is used by a different transaction that is waiting for approval", req.Memo))
+			return
+		}
+		log.Warnf("[api/send] Memo '%s' already has approval %s (%s)", req.Memo, waiting.ID, waiting.Status)
+		writeAwaitingApproval(w, &req, walletID, fromUsername, toIdentifier, waiting.ID)
 		return
 	}
 
@@ -312,6 +350,13 @@ func (s Service) Send(w http.ResponseWriter, r *http.Request) {
 			RespondError(w, "Failed to create pending transaction")
 			return
 		}
+		// Without this a repeat of the request would ask for a second approval.
+		if err := RecordPendingMemoApproval(s.Bot, fromUser, req.Memo, pendingTx.ID); err != nil {
+			log.Errorf("[api/send] Could not record the approval of memo '%s': %v", req.Memo, err)
+			abandonPendingTransaction(s.Bot, pendingTx)
+			RespondError(w, "Failed to create pending transaction")
+			return
+		}
 
 		// Send approval request using Telegram callback buttons (same as /send command)
 		err = telegram.CreateAPIApprovalRequest(s.Bot, fromUser, toUser, toIdentifier, req.Amount, req.Memo, pendingTx.ID, clientIP, pendingTx.ExpiryTime)
@@ -322,43 +367,34 @@ func (s Service) Send(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		response := SendResponse{
-			Success: false,
-			Status:  StatusAwaitingApproval,
-			Message: fmt.Sprintf("Transaction requires admin approval (amount: %s > threshold: %s). Approval request sent to you via Telegram. Transaction ID: %s",
-				thirdparty.FormatSatsWithLKR(req.Amount), thirdparty.FormatSatsWithLKR(GetWalletAdminApprovalThreshold(walletID)), pendingTx.ID),
-			FromUser:  fromUsername,
-			ToUser:    toIdentifier,
-			Amount:    req.Amount,
-			AmountLKR: getLKRValue(req.Amount),
-			Memo:      req.Memo,
-		}
-
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusAccepted) // 202 Accepted - request received but needs approval
-		json.NewEncoder(w).Encode(response)
+		writeAwaitingApproval(w, &req, walletID, fromUsername, toIdentifier, pendingTx.ID)
 		return
 	}
 
 	// Create transaction memo
 	fromUserStr := telegram.UserLabel(fromUser)
 	toUserStr := telegram.UserLabel(toUser)
-	transactionMemo := fmt.Sprintf("💸 API Send from %s to %s.", fromUserStr, toUserStr)
-	if req.Memo != "" {
-		transactionMemo += fmt.Sprintf(" Memo: %s", req.Memo)
-	}
+	transactionMemo := telegram.APISendMemo(fromUserStr, toUserStr, req.Memo, false)
 
 	// Create and execute transaction
 	t := telegram.NewTransaction(s.Bot, fromUser, toUser, req.Amount, telegram.TransactionType("api_send"))
 	t.Memo = transactionMemo
 
 	success, err := t.Send()
+	if errors.Is(err, telegram.ErrSendUnresolved) {
+		log.Errorf("[api/send] Transaction from %s to %s is unresolved (hash %s): %v", fromUserStr, toUserStr, t.Invoice.PaymentHash, err)
+		if s.Bot.ErrorLogger != nil {
+			s.Bot.ErrorLogger.LogTransactionError(err, "api_send", req.Amount, fromUser.Telegram, toUser.Telegram)
+		}
+		writeSendUnresolved(w, &req, fromUsername, toIdentifier, t.Invoice.PaymentHash)
+		return
+	}
 	if !success || err != nil {
 		log.Errorf("[api/send] Transaction failed from %s to %s: %v", fromUserStr, toUserStr, err)
 		if s.Bot.ErrorLogger != nil {
 			s.Bot.ErrorLogger.LogTransactionError(err, "api_send", req.Amount, fromUser.Telegram, toUser.Telegram)
 		}
-		RespondError(w, fmt.Sprintf("Transaction failed: %v", err))
+		RespondError(w, sendFailure(err))
 		return
 	}
 
@@ -409,6 +445,61 @@ func (s Service) Send(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(response)
 }
 
+// senderLookupFailure is the answer when a wallet's bot user can't be loaded.
+func senderLookupFailure(username string, err error) string {
+	if errors.Is(err, database.ErrAmbiguousUsername) {
+		return fmt.Sprintf("Sender '@%s' matches more than one wallet. Nothing was sent; message the bot from that account once, then retry.", username)
+	}
+	return fmt.Sprintf("Sender '@%s' not found or has no wallet", username)
+}
+
+// sendFailure is the answer for a transfer that did not happen. The error itself
+// can name internal hosts, so it only goes to the log. Callers tell a low
+// balance by the words, so those stay.
+func sendFailure(err error) string {
+	if err != nil {
+		msg := strings.ToLower(err.Error())
+		if strings.Contains(msg, "insufficient balance") || strings.Contains(msg, "balance too low") {
+			return "Transaction failed: insufficient balance. Nothing was sent."
+		}
+	}
+	return "Transaction failed. Nothing was sent."
+}
+
+// writeSendUnresolved answers 202 "pending" for a transfer that may have gone
+// through, as for an invoice payment that is still in flight.
+func writeSendUnresolved(w http.ResponseWriter, req *SendRequest, fromUsername, toIdentifier, paymentHash string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusAccepted)
+	json.NewEncoder(w).Encode(SendResponse{
+		Status:      lnbits.PaymentStatePending.String(),
+		Message:     "The outcome of this transfer is not known yet. Repeat the request with the same memo, or poll /api/v1/send/payment/{payment_hash}. Do not send it again with another memo.",
+		FromUser:    fromUsername,
+		ToUser:      toIdentifier,
+		Amount:      req.Amount,
+		AmountLKR:   getLKRValue(req.Amount),
+		Memo:        req.Memo,
+		PaymentHash: paymentHash,
+	})
+}
+
+// writeAwaitingApproval answers 202 for a transfer that waits for an operator.
+func writeAwaitingApproval(w http.ResponseWriter, req *SendRequest, walletID, fromUsername, toIdentifier, pendingID string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusAccepted) // 202 Accepted - request received but needs approval
+	json.NewEncoder(w).Encode(SendResponse{
+		Success: false,
+		Status:  StatusAwaitingApproval,
+		Message: fmt.Sprintf("Transaction requires admin approval (amount: %s > threshold: %s). Approval request sent to you via Telegram. Transaction ID: %s",
+			thirdparty.FormatSatsWithLKR(req.Amount), thirdparty.FormatSatsWithLKR(GetWalletAdminApprovalThreshold(walletID)), pendingID),
+		FromUser:  fromUsername,
+		ToUser:    toIdentifier,
+		Amount:    req.Amount,
+		AmountLKR: getLKRValue(req.Amount),
+		Memo:      req.Memo,
+	})
+}
+
 // SendStatus handles GET /api/v1/send/status/{transaction_id}
 func (s Service) SendStatus(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
@@ -418,21 +509,34 @@ func (s Service) SendStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pt, err := LoadPendingTransaction(txID, s.Bot)
-	if err != nil {
-		log.Warnf("[api/send/status] Transaction not found: %s: %v", txID, err)
-		RespondError(w, fmt.Sprintf("Transaction '%s' not found", txID))
+	authenticatedWallet, _ := r.Context().Value("authenticated_wallet").(string)
+	wallet, exists := GetWhitelistedWallets()[authenticatedWallet]
+	if !exists {
+		log.Errorf("[api/send/status] No known authenticated wallet (%q)", authenticatedWallet)
+		RespondError(w, "Authentication failed")
 		return
 	}
 
-	// Auto-mark as expired if past expiry time but still awaiting approval.
-	// Only StatusPending is expirable: StatusInFlight means the payment was
-	// approved and accepted by the node, so reporting it as expired would tell
-	// the caller sats that may already have settled were never sent.
-	status := pt.Status
-	if status == StatusPending && pt.IsExpired() {
-		status = StatusExpired
+	pt, err := LoadPendingTransaction(txID, s.Bot)
+	if err == nil && !s.ownsPendingTransaction(wallet, pt) {
+		// The same answer as for an unknown ID, so IDs can't be probed.
+		err = fmt.Errorf("it belongs to another wallet than %s: %w", authenticatedWallet, buntdb.ErrNotFound)
 	}
+	if err != nil {
+		log.Warnf("[api/send/status] Transaction not found: %s: %v", txID, err)
+		// 404 only when there is certainly no such request: callers take it as
+		// "nothing was sent". Anything else is unknown, so ask again.
+		code, message := http.StatusNotFound, fmt.Sprintf("Transaction '%s' not found", txID)
+		if !errors.Is(err, buntdb.ErrNotFound) {
+			code, message = http.StatusInternalServerError, "Could not read the transaction. Try again."
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
+		json.NewEncoder(w).Encode(ErrorResponse{Message: message})
+		return
+	}
+
+	status := currentApprovalStatus(s.Bot, pt)
 
 	type StatusResponse struct {
 		ID               string     `json:"id"`
@@ -469,6 +573,17 @@ func (s Service) SendStatus(w http.ResponseWriter, r *http.Request) {
 		ApprovedBy:       pt.ApprovedBy,
 		ApprovalTime:     pt.ApprovalTime,
 	})
+}
+
+// ownsPendingTransaction reports whether pt was requested by wallet.
+func (s Service) ownsPendingTransaction(wallet internal.WhitelistedWallet, pt *PendingTransaction) bool {
+	if pt.FromAccountID != "" {
+		if user, err := telegram.GetUserByTelegramUsername(wallet.Username, *s.Bot); err == nil {
+			return telegram.AccountIDOf(user) == pt.FromAccountID
+		}
+	}
+	// Requests from before account IDs, or the wallet's user can't be loaded.
+	return strings.EqualFold(strings.TrimPrefix(wallet.Username, "@"), strings.TrimPrefix(pt.FromUsername, "@"))
 }
 
 // sendToInvoice pays a bolt11 Lightning invoice externally via lnbits.
@@ -522,7 +637,12 @@ func (s Service) sendToInvoice(w http.ResponseWriter, r *http.Request, walletID,
 	fromUser, err := telegram.GetUserByTelegramUsername(fromUsername, *s.Bot)
 	if err != nil {
 		log.Errorf("[api/send] Could not find sender user %s: %v", fromUsername, err)
-		RespondError(w, fmt.Sprintf("Sender '@%s' not found or has no wallet", fromUsername))
+		RespondError(w, senderLookupFailure(fromUsername, err))
+		return
+	}
+	if telegram.Banned(fromUser) {
+		log.Warnf("[api/send] Sender %s is banned", fromUsername)
+		RespondError(w, fmt.Sprintf("Sender '@%s' cannot send payments", fromUsername))
 		return
 	}
 
@@ -820,8 +940,8 @@ func (s Service) sendToLightningAddress(fromUser *lnbits.User, lightningAddress 
 
 // getLKRValue converts satoshi amount to LKR string or returns empty string if price unavailable
 func getLKRValue(amount int64) string {
-	lkrPerSat, _, err := thirdparty.GetSatPrice()
-	if err != nil {
+	lkrPerSat, ok := thirdparty.DisplayLKRPerSat()
+	if !ok {
 		return "" // Return empty string if LKR price is unavailable
 	}
 	lkrValue := lkrPerSat * float64(amount)
