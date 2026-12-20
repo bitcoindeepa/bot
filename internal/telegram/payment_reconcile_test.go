@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -25,14 +26,16 @@ const (
 // reconFixture is a reconciler over an in-memory Bunt with a stubbed lnbits
 // lookup and a clock the test moves.
 type reconFixture struct {
-	r         *paymentReconciler
-	clock     time.Time
-	mu        sync.Mutex
-	states    map[string]lnbits.PaymentState // hash -> what lnbits answers
-	missing   map[string]bool                // hash -> lnbits answers 404
-	lookupErr error
-	checks    map[string]int
-	returned  []PaymentWatch
+	r            *paymentReconciler
+	clock        time.Time
+	mu           sync.Mutex
+	states       map[string]lnbits.PaymentState // hash -> what lnbits answers
+	missing      map[string]bool                // hash -> lnbits answers 404
+	lookupErr    error
+	checks       map[string]int
+	returned     []PaymentWatch
+	delivered    []PaymentWatch
+	stillPending []PaymentWatch
 }
 
 func newReconFixture(t *testing.T) *reconFixture {
@@ -64,10 +67,17 @@ func newReconFixture(t *testing.T) *reconFixture {
 			}
 			return &lnbits.User{Name: "u-" + walletID, Wallet: &lnbits.Wallet{ID: walletID}}, nil
 		},
-		returned: func(u *lnbits.User, p PaymentWatch) {
+		tell: func(u *lnbits.User, p PaymentWatch, e paymentEvent) {
 			f.mu.Lock()
 			defer f.mu.Unlock()
-			f.returned = append(f.returned, p)
+			switch e {
+			case paymentEventReturned:
+				f.returned = append(f.returned, p)
+			case paymentEventDelivered:
+				f.delivered = append(f.delivered, p)
+			case paymentEventStillPending:
+				f.stillPending = append(f.stillPending, p)
+			}
 		},
 		minAge: 75 * time.Second,
 		now:    func() time.Time { return f.clock },
@@ -278,27 +288,113 @@ func TestReconcileMinAge(t *testing.T) {
 	}
 }
 
-func TestPaymentReturnedMessage(t *testing.T) {
-	saved := formatReturnedSats
-	defer func() { formatReturnedSats = saved }()
-	formatReturnedSats = func(sats int64) string { return fmt.Sprintf("%d sat", sats) }
+func TestPaymentEventMessage(t *testing.T) {
+	saved := formatPaymentSats
+	defer func() { formatPaymentSats = saved }()
+	formatPaymentSats = func(sats int64) string { return fmt.Sprintf("%d sat", sats) }
 
 	p := PaymentWatch{AmountMsat: 12_345_000}
-	if m := paymentReturnedMessage(p); m != "↩️ Your payment of 12345 sat didn't go through. The sats are back in your balance." {
-		t.Errorf("failed: %q", m)
+	for e, want := range map[paymentEvent]string{
+		paymentEventReturned:     "↩️ Your payment of 12345 sat didn't go through. The sats are back in your balance.",
+		paymentEventDelivered:    "✅ Your payment of 12345 sat was delivered.",
+		paymentEventStillPending: "⏳ Your payment of 12345 sat is still being delivered. Your sats are safe: they will either arrive or come back to your balance.",
+	} {
+		if m := paymentEventMessage(p, e); m != want {
+			t.Errorf("event %d: %q", e, m)
+		}
 	}
-	if m := paymentReturnedMessage(PaymentWatch{}); m != "↩️ Your payment didn't go through. The sats are back in your balance." {
+	if m := paymentEventMessage(PaymentWatch{}, paymentEventReturned); m != "↩️ Your payment didn't go through. The sats are back in your balance." {
 		t.Errorf("amountless: %q", m)
 	}
 	p.PayErrored = true
-	if m := paymentReturnedMessage(p); m != "" {
+	if m := paymentEventMessage(p, paymentEventReturned); m != "" {
 		t.Errorf("failure the command already reported: %q", m)
+	}
+}
+
+// A payment the user was told is on its way: one "still being delivered"
+// notice after paymentStillPendingAfter, then one "delivered" when it settles.
+func TestReconcileToldPendingFollowsUp(t *testing.T) {
+	f := newReconFixture(t)
+	f.send("w1", reconHashA, 5_000_000)
+	if !markToldPending(f.r.db, "w1", reconHashA) {
+		t.Fatal("markToldPending refused a tracked payment")
+	}
+	f.states[reconHashA] = lnbits.PaymentStatePending
+
+	f.clock = f.clock.Add(2 * time.Minute)
+	f.pass()
+	if len(f.stillPending) != 0 {
+		t.Fatal("still-pending notice sent too early")
+	}
+	f.clock = f.clock.Add(paymentStillPendingAfter)
+	for i := 0; i < 3; i++ {
+		f.pass()
+	}
+	if len(f.stillPending) != 1 {
+		t.Fatalf("still-pending notices = %d, want 1", len(f.stillPending))
+	}
+
+	f.states[reconHashA] = lnbits.PaymentStateSettled
+	f.pass()
+	f.pass()
+	if len(f.delivered) != 1 || len(f.returned) != 0 || f.tracked("w1", reconHashA) {
+		t.Errorf("delivered %d, returned %d, tracked %v", len(f.delivered), len(f.returned), f.tracked("w1", reconHashA))
+	}
+}
+
+// Without the user having been told it is on its way, a settled payment and a
+// long-pending one stay quiet: the command already said "sent".
+func TestReconcileQuietUnlessToldPending(t *testing.T) {
+	f := newReconFixture(t)
+	f.send("w1", reconHashA, 1000)
+	f.send("w2", reconHashB, 1000)
+	f.states[reconHashA] = lnbits.PaymentStatePending
+	f.states[reconHashB] = lnbits.PaymentStateSettled
+	f.clock = f.clock.Add(time.Hour)
+	f.pass()
+	f.pass()
+	if len(f.delivered)+len(f.stillPending)+len(f.returned) != 0 {
+		t.Errorf("delivered %v, still pending %v, returned %v", f.delivered, f.stillPending, f.returned)
+	}
+}
+
+// A told-pending payment that then fails gets the returned notice only.
+func TestReconcileToldPendingThenFails(t *testing.T) {
+	f := newReconFixture(t)
+	f.send("w1", reconHashA, 1000)
+	markToldPending(f.r.db, "w1", reconHashA)
+	f.states[reconHashA] = lnbits.PaymentStateFailed
+	f.clock = f.clock.Add(2 * time.Minute)
+	f.pass()
+	if len(f.returned) != 1 || len(f.delivered) != 0 {
+		t.Errorf("returned %d, delivered %d", len(f.returned), len(f.delivered))
+	}
+}
+
+// markToldPending reports false when nothing will follow up.
+func TestMarkToldPendingUntracked(t *testing.T) {
+	f := newReconFixture(t)
+	if markToldPending(f.r.db, "w1", reconHashA) {
+		t.Error("untracked payment marked")
+	}
+	if markToldPending(nil, "w1", reconHashA) {
+		t.Error("nil db marked")
+	}
+}
+
+func TestPayPendingMessage(t *testing.T) {
+	if m := payPendingMessage(true); !strings.Contains(m, "We'll let you know") {
+		t.Errorf("tracked: %q", m)
+	}
+	if m := payPendingMessage(false); strings.Contains(m, "We'll let you know") || !strings.Contains(m, "/balance") {
+		t.Errorf("untracked: %q", m)
 	}
 }
 
 // When the pay request errored, the command already said the payment failed:
 // a failure is still resolved and the balance refreshed (the message is
-// skipped, see TestPaymentReturnedMessage), and a success is never reported
+// skipped, see TestPaymentEventMessage), and a success is never reported
 // as returned.
 func TestReconcileAfterPayError(t *testing.T) {
 	f := newReconFixture(t)
