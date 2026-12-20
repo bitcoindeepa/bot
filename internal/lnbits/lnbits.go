@@ -269,6 +269,8 @@ func (w Wallet) Pay(params PaymentParams, c *Client) (wtx Invoice, err error) {
 		"Accept":       "application/json",
 		"X-Api-Key":    w.Adminkey,
 	}
+	sent := c.trackOutgoing(w, params)
+	defer func() { sent(err) }()
 	resp, err := c.payClient().Post(c.url+"/api/v1/payments", adminHeader, req.BodyJSON(&params))
 	if err != nil {
 		return

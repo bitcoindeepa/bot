@@ -141,6 +141,7 @@ func (c Client) WaitForOutgoingPayment(w Wallet, paymentHash string, timeout tim
 		} else {
 			last = settlementOf(payment)
 			if last.State == PaymentStateSettled || last.State == PaymentStateFailed {
+				c.resolved(w, paymentHash, last)
 				return last
 			}
 		}
@@ -182,7 +183,20 @@ func (c Client) PriorPayment(w Wallet, paymentHash string) (settlement PaymentSe
 	if err != nil {
 		return PaymentSettlement{}, false, err
 	}
-	return settlementOf(payment), true, nil
+	settlement = settlementOf(payment)
+	c.resolved(w, paymentHash, settlement)
+	return settlement, true, nil
+}
+
+// CheckOutgoingPayment looks paymentHash up in w once, like PriorPayment, but
+// does not tell the PaymentTracker about the outcome: it is the tracker's own
+// lookup. The lookup makes lnbits ask its funding source for the payment's
+// real status, so a payment the node has given up on is marked failed (and its
+// sats returned to the wallet) by lnbits itself.
+func (c Client) CheckOutgoingPayment(w Wallet, paymentHash string) (PaymentSettlement, bool, error) {
+	untracked := c
+	untracked.tracker = nil
+	return untracked.PriorPayment(w, paymentHash)
 }
 
 // settlementOf turns one lnbits payment lookup into a PaymentSettlement.
