@@ -1,0 +1,433 @@
+package telegram
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/LightningTipBot/LightningTipBot/internal/lnbits"
+)
+
+const (
+	reconHashA = "aa00000000000000000000000000000000000000000000000000000000000000"
+	reconHashB = "bb00000000000000000000000000000000000000000000000000000000000000"
+	// From the BOLT11 spec examples: 250,000 sats, hash 0001..0102.
+	reconInvoice     = "lnbc2500u1pvjluezpp5qqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqypqdq5xysxxatsyp3k7enxv4jsxqzpuaztrnwngzn3kdzw5hydlzf03qdgm2hdq27cqv3agm2awhz5se903vruatfhq77w3ls4evs3ch9zw97j25emudupq63nyw24cg27h2rspfj9srp"
+	reconInvoiceHash = "0001020304050607080900010203040506070809000102030405060708090102"
+)
+
+// reconFixture is a reconciler over an in-memory Bunt with a stubbed lnbits
+// lookup and a clock the test moves.
+type reconFixture struct {
+	r         *paymentReconciler
+	clock     time.Time
+	mu        sync.Mutex
+	states    map[string]lnbits.PaymentState // hash -> what lnbits answers
+	missing   map[string]bool                // hash -> lnbits answers 404
+	lookupErr error
+	checks    map[string]int
+	returned  []PaymentWatch
+}
+
+func newReconFixture(t *testing.T) *reconFixture {
+	t.Helper()
+	bot := buntBot(t)
+	f := &reconFixture{
+		clock:   time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC),
+		states:  map[string]lnbits.PaymentState{},
+		missing: map[string]bool{},
+		checks:  map[string]int{},
+	}
+	f.r = &paymentReconciler{
+		db: bot.Bunt,
+		check: func(w lnbits.Wallet, hash string) (lnbits.PaymentSettlement, bool, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.checks[hash]++
+			if f.lookupErr != nil {
+				return lnbits.PaymentSettlement{}, false, f.lookupErr
+			}
+			if f.missing[hash] {
+				return lnbits.PaymentSettlement{}, false, nil
+			}
+			return lnbits.PaymentSettlement{State: f.states[hash]}, true, nil
+		},
+		user: func(walletID string) (*lnbits.User, error) {
+			if walletID == "gone" {
+				return nil, nil
+			}
+			return &lnbits.User{Name: "u-" + walletID, Wallet: &lnbits.Wallet{ID: walletID}}, nil
+		},
+		returned: func(u *lnbits.User, p PaymentWatch) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.returned = append(f.returned, p)
+		},
+		minAge: 75 * time.Second,
+		now:    func() time.Time { return f.clock },
+	}
+	return f
+}
+
+// send tracks a payment and marks its pay request returned, as Wallet.Pay does.
+func (f *reconFixture) send(wallet, hash string, msat int64) {
+	f.r.Track(wallet, hash, msat)
+	f.r.Sent(wallet, hash, false)
+}
+
+func (f *reconFixture) tracked(wallet, hash string) bool {
+	ok, _ := f.r.db.Exists(&PaymentWatch{WalletID: wallet, PaymentHash: hash})
+	return ok
+}
+
+func (f *reconFixture) pass() reconcileResult { return f.r.pass(context.Background()) }
+
+// pending -> failed: the sats are reported back once, and running the job
+// again does nothing.
+func TestReconcileFailedReturnsOnce(t *testing.T) {
+	f := newReconFixture(t)
+	f.send("w1", reconHashA, 12_345_000)
+	f.states[reconHashA] = lnbits.PaymentStatePending
+	f.clock = f.clock.Add(2 * time.Minute)
+
+	if res := f.pass(); res.Pending != 1 || res.Returned != 0 || len(f.returned) != 0 {
+		t.Fatalf("still pending: %+v, returned %v", res, f.returned)
+	}
+	if !f.tracked("w1", reconHashA) {
+		t.Fatal("a pending payment was forgotten")
+	}
+
+	f.states[reconHashA] = lnbits.PaymentStateFailed // the node gave up
+	if res := f.pass(); res.Returned != 1 {
+		t.Fatalf("failed payment not returned: %+v", res)
+	}
+	if len(f.returned) != 1 || f.returned[0].AmountMsat != 12_345_000 || f.returned[0].WalletID != "w1" {
+		t.Fatalf("returned = %+v", f.returned)
+	}
+	if f.tracked("w1", reconHashA) {
+		t.Error("a resolved payment is still tracked")
+	}
+
+	for i := 0; i < 3; i++ {
+		if res := f.pass(); res != (reconcileResult{}) {
+			t.Fatalf("re-run %d did something: %+v", i, res)
+		}
+	}
+	if len(f.returned) != 1 || f.checks[reconHashA] != 2 {
+		t.Errorf("after re-runs: returned %d times, %d lookups", len(f.returned), f.checks[reconHashA])
+	}
+
+	// A retry of the same invoice is a new attempt: if it fails too, that
+	// failure is reported, once.
+	f.send("w1", reconHashA, 12_345_000)
+	f.clock = f.clock.Add(2 * time.Minute)
+	f.pass()
+	f.pass()
+	if len(f.returned) != 2 {
+		t.Errorf("retry failure reported %d times in total, want 2", len(f.returned))
+	}
+}
+
+// pending -> settled is never reported as returned.
+func TestReconcileSettledNeverReturns(t *testing.T) {
+	f := newReconFixture(t)
+	f.send("w1", reconHashA, 5_000_000)
+	f.states[reconHashA] = lnbits.PaymentStatePending
+	f.clock = f.clock.Add(2 * time.Minute)
+	f.pass()
+	f.states[reconHashA] = lnbits.PaymentStateSettled
+	if res := f.pass(); res.Settled != 1 || res.Returned != 0 {
+		t.Fatalf("settled: %+v", res)
+	}
+	f.pass()
+	if len(f.returned) != 0 || f.tracked("w1", reconHashA) {
+		t.Errorf("settled payment: returned %v, tracked %v", f.returned, f.tracked("w1", reconHashA))
+	}
+}
+
+// Anything short of lnbits saying failed or settled leaves the payment
+// alone: pending, an answer it cannot classify, or a lookup error.
+func TestReconcileUnsureLeavesPaymentAlone(t *testing.T) {
+	f := newReconFixture(t)
+	f.send("w1", reconHashA, 1000)
+	f.send("w2", reconHashB, 1000)
+	f.states[reconHashA] = lnbits.PaymentStatePending
+	f.states[reconHashB] = lnbits.PaymentStateUnknown
+	f.clock = f.clock.Add(2 * time.Minute)
+	for i := 0; i < 3; i++ {
+		if res := f.pass(); res.Pending != 2 || res.Returned != 0 {
+			t.Fatalf("pass %d: %+v", i, res)
+		}
+	}
+	f.lookupErr = errors.New("lnbits down")
+	if res := f.pass(); res.Pending != 2 {
+		t.Fatalf("lookup error: %+v", res)
+	}
+	if len(f.returned) != 0 || !f.tracked("w1", reconHashA) || !f.tracked("w2", reconHashB) {
+		t.Errorf("unsure payments changed: returned %v", f.returned)
+	}
+}
+
+// A payment is left to its caller until the caller has stopped waiting.
+func TestReconcileWaitsForCaller(t *testing.T) {
+	f := newReconFixture(t)
+	f.states[reconHashA] = lnbits.PaymentStateFailed
+	f.r.Track("w1", reconHashA, 1000) // pay request still running
+
+	f.clock = f.clock.Add(5 * time.Minute)
+	f.pass()
+	if f.checks[reconHashA] != 0 {
+		t.Fatal("checked a payment whose pay request is still running")
+	}
+	f.r.Sent("w1", reconHashA, false)
+	f.clock = f.clock.Add(60 * time.Second)
+	f.pass()
+	if f.checks[reconHashA] != 0 {
+		t.Fatal("checked a payment its caller may still be waiting on")
+	}
+	f.clock = f.clock.Add(20 * time.Second)
+	if res := f.pass(); res.Returned != 1 {
+		t.Fatalf("not checked once the caller stopped waiting: %+v", res)
+	}
+
+	// A pay request that never returned (the bot restarted) is checked
+	// after paymentUnsentCheckAfter.
+	f.states[reconHashB] = lnbits.PaymentStateFailed
+	f.r.Track("w2", reconHashB, 1000)
+	f.clock = f.clock.Add(paymentUnsentCheckAfter)
+	if res := f.pass(); res.Returned != 1 {
+		t.Fatalf("unsent payment not checked: %+v", res)
+	}
+}
+
+// A caller that saw the outcome and told the user resolves the payment, so
+// the user is not told twice.
+func TestReconcileSkipsResolvedByCaller(t *testing.T) {
+	f := newReconFixture(t)
+	f.states[reconHashA] = lnbits.PaymentStateFailed
+	f.send("w1", reconHashA, 1000)
+	f.r.Resolved("w1", reconHashA)
+	f.clock = f.clock.Add(time.Hour)
+	f.pass()
+	if f.checks[reconHashA] != 0 || len(f.returned) != 0 {
+		t.Errorf("resolved payment checked %d times, returned %v", f.checks[reconHashA], f.returned)
+	}
+}
+
+// lnbits has no record: nothing was debited. Forget it, but only once the pay
+// request cannot still be on its way, and never report sats back.
+func TestReconcileMissingPayment(t *testing.T) {
+	f := newReconFixture(t)
+	f.missing[reconHashA] = true
+	f.send("w1", reconHashA, 1000)
+	f.clock = f.clock.Add(2 * time.Minute)
+	if res := f.pass(); res.Pending != 1 || !f.tracked("w1", reconHashA) {
+		t.Fatalf("young missing payment: %+v", res)
+	}
+	f.clock = f.clock.Add(paymentForgetMissingAfter)
+	if res := f.pass(); res.Forgotten != 1 || f.tracked("w1", reconHashA) {
+		t.Fatalf("old missing payment: %+v", res)
+	}
+	if len(f.returned) != 0 {
+		t.Errorf("missing payment reported back: %v", f.returned)
+	}
+}
+
+// A wallet that no bot user owns is forgotten without a lookup.
+func TestReconcileUnknownWallet(t *testing.T) {
+	f := newReconFixture(t)
+	f.send("gone", reconHashA, 1000)
+	f.clock = f.clock.Add(time.Hour)
+	if res := f.pass(); res.Forgotten != 1 || f.checks[reconHashA] != 0 {
+		t.Fatalf("unknown wallet: %+v, %d lookups", res, f.checks[reconHashA])
+	}
+}
+
+// Overlapping passes report a failed payment once.
+func TestReconcileConcurrentPassesReturnOnce(t *testing.T) {
+	f := newReconFixture(t)
+	f.states[reconHashA] = lnbits.PaymentStateFailed
+	f.send("w1", reconHashA, 1000)
+	f.clock = f.clock.Add(time.Hour)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); f.pass() }()
+	}
+	wg.Wait()
+	if len(f.returned) != 1 {
+		t.Errorf("returned %d times, want 1", len(f.returned))
+	}
+}
+
+func TestReconcileMinAge(t *testing.T) {
+	if got := reconcileMinAge(90*time.Second, 60*time.Second); got != 90*time.Second {
+		t.Errorf("interval longer than caller waits: %s", got)
+	}
+	if got := reconcileMinAge(15*time.Second, 120*time.Second); got != 135*time.Second {
+		t.Errorf("long api send wait: %s", got)
+	}
+	if got := reconcileMinAge(15*time.Second, 0); got != p2pSettleWait+paymentCallerMargin {
+		t.Errorf("p2p wait: %s", got)
+	}
+}
+
+func TestPaymentReturnedMessage(t *testing.T) {
+	saved := formatReturnedSats
+	defer func() { formatReturnedSats = saved }()
+	formatReturnedSats = func(sats int64) string { return fmt.Sprintf("%d sat", sats) }
+
+	p := PaymentWatch{AmountMsat: 12_345_000}
+	if m := paymentReturnedMessage(p); m != "↩️ Your payment of 12345 sat didn't go through. The sats are back in your balance." {
+		t.Errorf("failed: %q", m)
+	}
+	if m := paymentReturnedMessage(PaymentWatch{}); m != "↩️ Your payment didn't go through. The sats are back in your balance." {
+		t.Errorf("amountless: %q", m)
+	}
+	p.PayErrored = true
+	if m := paymentReturnedMessage(p); m != "" {
+		t.Errorf("failure the command already reported: %q", m)
+	}
+}
+
+// When the pay request errored, the command already said the payment failed:
+// a failure is still resolved and the balance refreshed (the message is
+// skipped, see TestPaymentReturnedMessage), and a success is never reported
+// as returned.
+func TestReconcileAfterPayError(t *testing.T) {
+	f := newReconFixture(t)
+	f.r.Track("w1", reconHashA, 1000)
+	f.r.Sent("w1", reconHashA, true)
+	f.r.Track("w2", reconHashB, 2000)
+	f.r.Sent("w2", reconHashB, true)
+	f.states[reconHashA] = lnbits.PaymentStateFailed
+	f.states[reconHashB] = lnbits.PaymentStateSettled
+	f.clock = f.clock.Add(2 * time.Minute)
+	if res := f.pass(); res.Returned != 1 || res.Settled != 1 {
+		t.Fatalf("%+v", res)
+	}
+	f.pass()
+	if len(f.returned) != 1 || !f.returned[0].PayErrored || f.returned[0].PaymentHash != reconHashA {
+		t.Errorf("returned = %+v", f.returned)
+	}
+}
+
+// reconLNbits is a stand-in lnbits that holds one wallet balance and debits it
+// optimistically on pay, like lnbits does. Its node fails the payment when
+// told to; the debit is reversed only when lnbits itself marks the payment
+// failed during a lookup, which is what real lnbits does.
+type reconLNbits struct {
+	mu          sync.Mutex
+	balanceMsat int64
+	status      string // "pending", "failed", "success"
+	nodeFailed  bool
+	posts       atomic.Int64
+	lookups     atomic.Int64
+	other       atomic.Int64
+}
+
+func (l *reconLNbits) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	switch {
+	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/payments":
+		l.posts.Add(1)
+		l.balanceMsat -= 250_000_000
+		l.status = "pending"
+		w.WriteHeader(http.StatusCreated)
+		w.Write([]byte(`{"payment_hash":"` + reconInvoiceHash + `","status":"pending"}`))
+	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/payments/"+reconInvoiceHash:
+		l.lookups.Add(1)
+		// lnbits re-checks a pending payment with its funding source
+		if l.status == "pending" && l.nodeFailed {
+			l.status = "failed"
+			l.balanceMsat += 250_000_000
+		}
+		w.Write([]byte(`{"paid":` + map[bool]string{true: "true", false: "false"}[l.status == "success"] +
+			`,"status":"` + l.status + `","details":{"status":"` + l.status + `"}}`))
+	default:
+		l.other.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+	}
+}
+
+// End to end against a stand-in lnbits: a payment the node fails comes back
+// through lnbits, the job reports it once, and the bot itself never asks
+// lnbits to credit anything.
+func TestReconcileAgainstFakeLNbits(t *testing.T) {
+	ln := &reconLNbits{balanceMsat: 300_000_000}
+	srv := httptest.NewServer(ln)
+	defer srv.Close()
+
+	f := newReconFixture(t)
+	client := lnbits.NewClient("admin", "token", srv.URL)
+	client.SetPaymentTracker(f.r)
+	f.r.check = client.CheckOutgoingPayment
+	wallet := lnbits.Wallet{ID: "w1", Adminkey: "a", Inkey: "k"}
+	f.r.user = func(string) (*lnbits.User, error) {
+		return &lnbits.User{Name: "u1", Wallet: &wallet}, nil
+	}
+
+	if _, err := wallet.Pay(lnbits.PaymentParams{Out: true, Bolt11: reconInvoice}, client); err != nil {
+		t.Fatal(err)
+	}
+	if !f.tracked("w1", reconInvoiceHash) {
+		t.Fatal("payment not tracked")
+	}
+	f.clock = f.clock.Add(2 * time.Minute)
+	f.pass()
+	if len(f.returned) != 0 || ln.balanceMsat != 50_000_000 {
+		t.Fatalf("in flight: returned %v, balance %d", f.returned, ln.balanceMsat)
+	}
+
+	ln.mu.Lock()
+	ln.nodeFailed = true
+	ln.mu.Unlock()
+	f.pass()
+	f.pass()
+	if len(f.returned) != 1 || f.returned[0].AmountMsat != 250_000_000 {
+		t.Fatalf("returned = %+v", f.returned)
+	}
+	if ln.balanceMsat != 300_000_000 {
+		t.Errorf("balance = %d msat, want the debit reversed once (300000000)", ln.balanceMsat)
+	}
+	if ln.posts.Load() != 1 || ln.other.Load() != 0 {
+		t.Errorf("bot made %d pay requests and %d other calls; it must only look payments up", ln.posts.Load(), ln.other.Load())
+	}
+	if ln.lookups.Load() != 2 {
+		t.Errorf("lookups = %d, want 2 (pending, then failed; nothing after it resolved)", ln.lookups.Load())
+	}
+}
+
+// A payment that settles on the stand-in lnbits is never reported back and
+// the balance stays debited.
+func TestReconcileAgainstFakeLNbitsSettled(t *testing.T) {
+	ln := &reconLNbits{balanceMsat: 300_000_000}
+	srv := httptest.NewServer(ln)
+	defer srv.Close()
+	f := newReconFixture(t)
+	client := lnbits.NewClient("admin", "token", srv.URL)
+	client.SetPaymentTracker(f.r)
+	f.r.check = client.CheckOutgoingPayment
+	wallet := lnbits.Wallet{ID: "w1", Adminkey: "a", Inkey: "k"}
+	f.r.user = func(string) (*lnbits.User, error) { return &lnbits.User{Name: "u1", Wallet: &wallet}, nil }
+
+	wallet.Pay(lnbits.PaymentParams{Out: true, Bolt11: reconInvoice}, client)
+	ln.mu.Lock()
+	ln.status = "success"
+	ln.mu.Unlock()
+	f.clock = f.clock.Add(2 * time.Minute)
+	if res := f.pass(); res.Settled != 1 {
+		t.Fatalf("%+v", res)
+	}
+	f.pass()
+	if len(f.returned) != 0 || ln.balanceMsat != 50_000_000 {
+		t.Errorf("settled payment: returned %v, balance %d", f.returned, ln.balanceMsat)
+	}
+}

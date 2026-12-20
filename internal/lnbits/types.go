@@ -30,6 +30,8 @@ type Client struct {
 	payHTTP    *req.Req
 	AdminKey   string
 	InvoiceKey string
+	// tracker follows outgoing payments, see PaymentTracker. Nil disables it.
+	tracker PaymentTracker
 }
 
 type User struct {

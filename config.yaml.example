@@ -46,6 +46,16 @@ lnbits:
   # right after a restart. Every webhook is also verified with lnbits either way.
   webhook_secret: ""
   lnbits_public_url: "link.mylnurl.com"
+  # Follows outgoing payments lnbits still reports as pending. Each check makes
+  # lnbits ask the node again, so a payment the node gave up on is marked failed
+  # by lnbits and its sats go back to the user. The bot never credits a wallet.
+  # All keys are optional; the values shown are the defaults.
+  payment_reconcile:
+    enabled: true
+    interval_seconds: 90
+    # How long to wait on lnbits' answer to a pay request. Giving up the wait
+    # does not cancel the payment; the reconcile job keeps following it.
+    pay_timeout_seconds: 86400
 database:
   db_path: "data/bot.db"
   buntdb_path: "data/bunt.db"
