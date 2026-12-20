@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/LightningTipBot/LightningTipBot/internal/telegram/intercept"
 
@@ -232,11 +233,43 @@ func (bot *TipBot) confirmPayHandler(ctx intercept.Context) (intercept.Context, 
 	}
 	payData.Hash = invoice.PaymentHash
 
+	// lnbits answering the pay request only means it accepted the payment.
+	// Wait briefly for the real outcome before telling the user anything.
+	hash := payData.Hash
+	if !lnbits.ValidPaymentHash(hash) {
+		if inv, err := decodepay.Decodepay(payData.Invoice); err == nil {
+			hash = inv.PaymentHash
+		}
+	}
+	settlement := bot.Client.WaitForOutgoingPayment(*user.Wallet, hash, payConfirmWait)
+
 	// do balance check for keyboard update
 	_, err = bot.GetUserBalance(user)
 	if err != nil {
 		errmsg := fmt.Sprintf("could not get balance of user %s", userStr)
 		log.Errorln(errmsg)
+	}
+
+	switch settlement.State {
+	case lnbits.PaymentStateSettled:
+	case lnbits.PaymentStateFailed:
+		log.Infof("[/pay] Payment of %s's invoice %s failed (%d sat)", userStr, payData.ID, payData.Amount)
+		bot.tryEditMessage(ctx.Message(), fmt.Sprintf(i18n.Translate(payData.LanguageCode, "invoicePaymentFailedMessage"), "it could not be delivered. Nothing was sent."), &tb.ReplyMarkup{})
+		return ctx, nil
+	default:
+		// Still in flight, or lnbits could not tell us. The payment may yet
+		// settle or fail: say neither. The payment reconcile job follows it
+		// and tells the user the outcome.
+		told := markToldPending(bot.Bunt, user.Wallet.ID, hash)
+		log.Infof("[/pay] Payment of %s's invoice %s still %s (%d sat)", userStr, payData.ID, settlement.State, payData.Amount)
+		if ctx.Message().Private() {
+			bot.tryDeleteMessage(ctx.Message())
+		} else {
+			bot.tryEditMessage(ctx.Message(), fmt.Sprintf("⏳ %s's payment is on its way.", str.MarkdownEscape(userStr)), &tb.ReplyMarkup{})
+		}
+		bot.trySendMessage(ctx.Sender(), payPendingMessage(told))
+		bot.sendPaySuccessAction(ctx, payData)
+		return ctx, nil
 	}
 
 	if ctx.Message().Private() {
@@ -251,7 +284,28 @@ func (bot *TipBot) confirmPayHandler(ctx intercept.Context) (intercept.Context, 
 		bot.tryEditMessage(ctx.Message(), fmt.Sprintf(i18n.Translate(payData.LanguageCode, "invoicePublicPaidMessage"), userStr), &tb.ReplyMarkup{})
 	}
 
-	// display LNURL success action if present
+	bot.sendPaySuccessAction(ctx, payData)
+
+	log.Infof("[⚡️ pay] User %s paid invoice %s (%d sat)", userStr, payData.ID, payData.Amount)
+	return ctx, nil
+}
+
+// payConfirmWait is how long /pay waits for a payment to settle before
+// telling the user it is on its way. Most payments settle within it.
+const payConfirmWait = 10 * time.Second
+
+// payPendingMessage tells the user a payment is still on its way. told says
+// the payment reconcile job will follow up with the outcome.
+func payPendingMessage(told bool) string {
+	if told {
+		return "⏳ Payment is on its way. We'll let you know when it's delivered, or if it doesn't go through."
+	}
+	return "⏳ Payment is on its way. Check /balance in a few minutes."
+}
+
+// sendPaySuccessAction shows the LNURL success action, if the invoice came
+// with one.
+func (bot *TipBot) sendPaySuccessAction(ctx intercept.Context, payData *PayData) {
 	sa := payData.SuccessAction
 	if sa.Tag == "message" && len(sa.Message) > 0 {
 		bot.trySendMessage(ctx.Sender(), fmt.Sprintf("✉️: `%s`", sa.Message))
@@ -261,9 +315,6 @@ func (bot *TipBot) confirmPayHandler(ctx intercept.Context) (intercept.Context, 
 			bot.trySendMessage(ctx.Sender(), fmt.Sprintf("✉️: %s", sa.Description))
 		}
 	}
-
-	log.Infof("[⚡️ pay] User %s paid invoice %s (%d sat)", userStr, payData.ID, payData.Amount)
-	return ctx, nil
 }
 
 // cancelPaymentHandler invoked when user clicked cancel on payment confirmation

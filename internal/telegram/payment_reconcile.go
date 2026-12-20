@@ -35,7 +35,10 @@ import (
 //   - failed:  lnbits has already returned the sats. Refresh the cached
 //     balance, tell the user once (unless the pay request errored, in which
 //     case the command already said it failed), forget the payment.
-//   - settled: forget it.
+//   - settled: forget it. If the user was told it was still on its way, tell
+//     them it was delivered.
+//   - pending for paymentStillPendingAfter after the user was told it was on
+//     its way: tell them once that it is still being delivered.
 //   - pending, unknown, or lookup error: keep it and ask again next time.
 //   - not found: lnbits never recorded it, so nothing was debited. Forget it
 //     once it is old enough that the pay request cannot still be arriving.
@@ -54,6 +57,9 @@ const (
 	// paymentChecksPerPass caps lookups per pass. Each one also counts toward
 	// the lnbits rate limit shared with live settlement checks.
 	paymentChecksPerPass = 30
+	// paymentStillPendingAfter is when a user who was told their payment is
+	// on its way hears that it is still being delivered.
+	paymentStillPendingAfter = 10 * time.Minute
 	// paymentStuckWarnAfter is when a still-pending payment is logged as stuck.
 	paymentStuckWarnAfter = 24 * time.Hour
 	// paymentUnsentCheckAfter is when a payment whose pay request never
@@ -77,6 +83,40 @@ type PaymentWatch struct {
 	// PayErrored is set when the pay request returned an error. The command
 	// that sent it has then told the user the payment failed.
 	PayErrored bool `json:"pay_errored,omitempty"`
+	// ToldPending is set when the command told the user the payment is on its
+	// way, so the job owes them the outcome.
+	ToldPending bool `json:"told_pending,omitempty"`
+}
+
+// paymentEvent is something the job tells a user about.
+type paymentEvent int
+
+const (
+	// paymentEventReturned: lnbits failed the payment; the sats are back.
+	paymentEventReturned paymentEvent = iota
+	// paymentEventDelivered: a payment the user was told is on its way settled.
+	paymentEventDelivered
+	// paymentEventStillPending: it is still on its way after a while.
+	paymentEventStillPending
+)
+
+// claim makes e happen once per payment attempt, even across overlapping
+// passes. A retry of the same invoice is a new attempt with its own CreatedAt.
+func (r *paymentReconciler) claim(p PaymentWatch, e paymentEvent) (bool, error) {
+	return r.db.ClaimOnce(fmt.Sprintf("payment-event:%d:%s:%d", e, p.Key(), p.CreatedAt.UnixNano()), paymentWatchTTL)
+}
+
+// markToldPending records that the user was told the payment wallet walletID
+// sent for hash is on its way. It reports false when the payment is not
+// tracked (the job is off, or the payment already resolved), in which case
+// nothing will follow up.
+func markToldPending(db *storage.DB, walletID, hash string) bool {
+	p := &PaymentWatch{WalletID: walletID, PaymentHash: hash}
+	if db == nil || db.Get(p) != nil {
+		return false
+	}
+	p.ToldPending = true
+	return db.SetWithTTL(p, paymentWatchTTL) == nil
 }
 
 // ready reports whether the payment is old enough to check: the caller that
@@ -104,9 +144,9 @@ type paymentReconciler struct {
 	check func(w lnbits.Wallet, hash string) (s lnbits.PaymentSettlement, found bool, err error)
 	// user returns the bot user that owns walletID, or nil if there is none.
 	user func(walletID string) (*lnbits.User, error)
-	// returned runs once per payment attempt that lnbits failed: refresh the
-	// balance and tell the user.
-	returned func(u *lnbits.User, p PaymentWatch)
+	// tell runs once per payment attempt and event: refresh the balance and
+	// tell the user.
+	tell func(u *lnbits.User, p PaymentWatch, e paymentEvent)
 	// minAge leaves a payment to the caller still waiting on it: a payment is
 	// checked only this long after its pay request returned.
 	minAge time.Duration
@@ -200,17 +240,24 @@ func (r *paymentReconciler) pass(ctx context.Context) reconcileResult {
 				res.Pending++
 			}
 		case s.State == lnbits.PaymentStateSettled:
+			claimed := false
+			if p.ToldPending {
+				if claimed, err = r.claim(p, paymentEventDelivered); err != nil {
+					res.Pending++ // try again next pass rather than lose the notice
+					continue
+				}
+			}
 			r.Resolved(p.WalletID, p.PaymentHash)
 			res.Settled++
 			if p.PayErrored {
 				log.Warnf("[payment reconcile] payment %s of wallet %s settled although its pay request errored", p.PaymentHash, p.WalletID)
 			}
+			if claimed {
+				r.tell(u, p, paymentEventDelivered)
+			}
 		case s.State == lnbits.PaymentStateFailed:
 			// lnbits marked it failed, which is what returned the sats.
-			// Act once per attempt, even across overlapping passes; a retry
-			// of the same invoice is a new attempt with its own CreatedAt.
-			claim := fmt.Sprintf("payment-returned:%s:%d", p.Key(), p.CreatedAt.UnixNano())
-			claimed, err := r.db.ClaimOnce(claim, paymentWatchTTL)
+			claimed, err := r.claim(p, paymentEventReturned)
 			if err != nil {
 				res.Pending++ // try again next pass rather than lose the notice
 				continue
@@ -219,10 +266,15 @@ func (r *paymentReconciler) pass(ctx context.Context) reconcileResult {
 			res.Returned++
 			if claimed {
 				log.Infof("[payment reconcile] lnbits failed payment %s of wallet %s; %d msat back in the balance", p.PaymentHash, p.WalletID, p.AmountMsat)
-				r.returned(u, p)
+				r.tell(u, p, paymentEventReturned)
 			}
 		default:
 			res.Pending++
+			if p.ToldPending && age >= paymentStillPendingAfter {
+				if ok, _ := r.claim(p, paymentEventStillPending); ok {
+					r.tell(u, p, paymentEventStillPending)
+				}
+			}
 			if age >= paymentStuckWarnAfter {
 				if ok, _ := r.db.ClaimOnce("payment-stuck:"+p.Key(), paymentWatchTTL); ok {
 					log.Warnf("[payment reconcile] payment %s of wallet %s still %s after %s", p.PaymentHash, p.WalletID, s.State, age.Round(time.Minute))
@@ -267,41 +319,55 @@ func (bot *TipBot) newPaymentReconciler(minAge time.Duration) *paymentReconciler
 			}
 			return u, nil
 		},
-		returned: bot.paymentReturned,
-		minAge:   minAge,
-		now:      time.Now,
+		tell:   bot.tellPaymentEvent,
+		minAge: minAge,
+		now:    time.Now,
 	}
 }
 
-// paymentReturned refreshes the user's cached balance and, unless the command
-// that sent the payment already reported it failed, tells them the sats are
-// back.
-func (bot *TipBot) paymentReturned(u *lnbits.User, p PaymentWatch) {
-	if _, err := bot.GetUserBalance(u); err != nil {
-		log.Warnf("[payment reconcile] could not refresh balance of wallet %s: %v", p.WalletID, err)
+// tellPaymentEvent refreshes the user's cached balance when the payment
+// resolved, and sends them the message for e, if any.
+func (bot *TipBot) tellPaymentEvent(u *lnbits.User, p PaymentWatch, e paymentEvent) {
+	if e != paymentEventStillPending {
+		if _, err := bot.GetUserBalance(u); err != nil {
+			log.Warnf("[payment reconcile] could not refresh balance of wallet %s: %v", p.WalletID, err)
+		}
 	}
-	msg := paymentReturnedMessage(p)
+	msg := paymentEventMessage(p, e)
 	if msg == "" || u.Telegram == nil || u.Telegram.ID == 0 {
 		return
 	}
 	bot.trySendMessage(u.Telegram, msg)
 }
 
-// formatReturnedSats formats the amount in the returned-sats message. A variable so
-// tests need not fetch a live price.
-var formatReturnedSats = thirdparty.FormatSatsWithLKR
+// formatPaymentSats formats amounts in payment messages. A variable so tests
+// need not fetch a live price.
+var formatPaymentSats = thirdparty.FormatSatsWithLKR
 
-// paymentReturnedMessage is what to tell the user about a failed payment, or
-// "" when the command that sent it already said it failed.
-func paymentReturnedMessage(p PaymentWatch) string {
-	if p.PayErrored {
-		return ""
+// paymentAmount is "Your payment of <amount>", or "Your payment" for an
+// invoice without an amount.
+func paymentAmount(amountMsat int64) string {
+	if sats := amountMsat / 1000; sats > 0 {
+		return "Your payment of " + formatPaymentSats(sats)
 	}
-	amount := "Your payment"
-	if sats := p.AmountMsat / 1000; sats > 0 {
-		amount = "Your payment of " + formatReturnedSats(sats)
+	return "Your payment"
+}
+
+// paymentEventMessage is what to tell the user about e, or "" for nothing: a
+// failure the command already reported needs no second message.
+func paymentEventMessage(p PaymentWatch, e paymentEvent) string {
+	switch e {
+	case paymentEventReturned:
+		if p.PayErrored {
+			return ""
+		}
+		return fmt.Sprintf("↩️ %s didn't go through. The sats are back in your balance.", paymentAmount(p.AmountMsat))
+	case paymentEventDelivered:
+		return fmt.Sprintf("✅ %s was delivered.", paymentAmount(p.AmountMsat))
+	case paymentEventStillPending:
+		return fmt.Sprintf("⏳ %s is still being delivered. Your sats are safe: they will either arrive or come back to your balance.", paymentAmount(p.AmountMsat))
 	}
-	return fmt.Sprintf("↩️ %s didn't go through. The sats are back in your balance.", amount)
+	return ""
 }
 
 // StartPaymentReconcile applies the pay timeout, installs the payment tracker
