@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"net"
 	"net/http"
 	"runtime/debug"
@@ -45,6 +46,8 @@ func main() {
 	bot := telegram.NewBot()
 
 	defer withRecovery(bot.ErrorLogger)
+	// before anything can pay: every outgoing payment is tracked from here on
+	bot.StartPaymentReconcile(context.Background())
 	price.NewPriceWatcher().Start()
 	startApiServer(&bot)
 	bot.Start()
