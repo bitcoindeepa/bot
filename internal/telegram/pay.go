@@ -252,7 +252,9 @@ func (bot *TipBot) confirmPayHandler(ctx intercept.Context) (intercept.Context, 
 
 	switch settlement.State {
 	case lnbits.PaymentStateSettled:
+		defer bot.Client.OutcomeReported(*user.Wallet, hash, settlement)
 	case lnbits.PaymentStateFailed:
+		defer bot.Client.OutcomeReported(*user.Wallet, hash, settlement)
 		log.Infof("[/pay] Payment of %s's invoice %s failed (%d sat)", userStr, payData.ID, payData.Amount)
 		bot.tryEditMessage(ctx.Message(), fmt.Sprintf(i18n.Translate(payData.LanguageCode, "invoicePaymentFailedMessage"), "it could not be delivered. Nothing was sent."), &tb.ReplyMarkup{})
 		return ctx, nil
