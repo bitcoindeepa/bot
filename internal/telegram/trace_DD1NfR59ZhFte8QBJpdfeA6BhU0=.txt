@@ -1,0 +1,25 @@
+goroutine 301 [running]:
+runtime/debug.Stack()
+	/root/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.27.4.linux-amd64/src/runtime/debug/stack.go:26 +0x5e
+github.com/LightningTipBot/LightningTipBot/internal/telegram.debugStack()
+	/home/user/bot/internal/telegram/database.go:314 +0x13
+github.com/LightningTipBot/LightningTipBot/internal/telegram.UpdateUserRecord(0x37de3cc34000, {0x37de3c6df8e0, 0x37de3c942568, 0x0, 0x37de3cc15400, 0x37de3c56b880, 0x0, 0x0, {0x37de3c88bc50}})
+	/home/user/bot/internal/telegram/database.go:345 +0xab
+github.com/LightningTipBot/LightningTipBot/internal/telegram.(*TipBot).GetUserBalance(0x37de3c9c3cb8, 0x37de3cc34000)
+	/home/user/bot/internal/telegram/users.go:85 +0x266
+github.com/LightningTipBot/LightningTipBot/internal/telegram.(*TipBot).GetUserBalanceCached(0x37de3c9c3cb8, 0x37de3cc34000)
+	/home/user/bot/internal/telegram/users.go:67 +0xb2
+github.com/LightningTipBot/LightningTipBot/internal/telegram.(*TipBot).mainMenuBalanceButtonUpdate(0x37de3c9c3cb8, 0x6f)
+	/home/user/bot/internal/telegram/buttons.go:104 +0x1aa
+github.com/LightningTipBot/LightningTipBot/internal/telegram.(*TipBot).appendMainMenu(0x1721480?, 0x6f, {0xe45888?, 0x37de3c8ac270?}, {0x0, 0x0, 0x0})
+	/home/user/bot/internal/telegram/buttons.go:153 +0x3c
+github.com/LightningTipBot/LightningTipBot/internal/telegram.TipBot.trySendMessage({0x37de3c6df8e0, 0x37de3c942568, 0x0, 0x37de3cc15400, 0x37de3c56b880, 0x0, 0x0, {0x37de3c88bc50}}, {0x188e080, 0x37de3c5e1a90}, ...)
+	/home/user/bot/internal/telegram/telegram.go:46 +0x185
+github.com/LightningTipBot/LightningTipBot/internal/telegram.(*TipBot).p2pMarkInFlight(0x37de3cc05100, 0x37de3cbc9c80, 0x37de3c6cd2c0)
+	/home/user/bot/internal/telegram/p2p.go:669 +0x310
+github.com/LightningTipBot/LightningTipBot/internal/telegram.TestReconcileP2PInFlightFailsOnce(0x37de3c906908)
+	/home/user/bot/internal/telegram/payment_reconcile_test.go:653 +0x594
+testing.tRunner(0x37de3c906908, 0x189a318)
+	/root/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.27.4.linux-amd64/src/testing/testing.go:2195 +0xea
+created by testing.(*T).Run in goroutine 1
+	/root/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.27.4.linux-amd64/src/testing/testing.go:2260 +0x4d4

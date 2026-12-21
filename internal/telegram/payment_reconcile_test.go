@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/LightningTipBot/LightningTipBot/internal/lnbits"
+	"github.com/LightningTipBot/LightningTipBot/internal/storage"
 )
 
 const (
@@ -49,7 +50,7 @@ func newReconFixture(t *testing.T) *reconFixture {
 	}
 	f.r = &paymentReconciler{
 		db: bot.Bunt,
-		check: func(w lnbits.Wallet, hash string) (lnbits.PaymentSettlement, bool, error) {
+		check: func(_ context.Context, w lnbits.Wallet, hash string) (lnbits.PaymentSettlement, bool, error) {
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			f.checks[hash]++
@@ -98,6 +99,12 @@ func (f *reconFixture) tracked(wallet, hash string) bool {
 
 func (f *reconFixture) pass() reconcileResult { return f.r.pass(context.Background()) }
 
+// passLater runs a pass once every open payment is due again.
+func (f *reconFixture) passLater() reconcileResult {
+	f.clock = f.clock.Add(paymentRecheckMax)
+	return f.pass()
+}
+
 // pending -> failed: the sats are reported back once, and running the job
 // again does nothing.
 func TestReconcileFailedReturnsOnce(t *testing.T) {
@@ -114,7 +121,7 @@ func TestReconcileFailedReturnsOnce(t *testing.T) {
 	}
 
 	f.states[reconHashA] = lnbits.PaymentStateFailed // the node gave up
-	if res := f.pass(); res.Returned != 1 {
+	if res := f.passLater(); res.Returned != 1 {
 		t.Fatalf("failed payment not returned: %+v", res)
 	}
 	if len(f.returned) != 1 || f.returned[0].AmountMsat != 12_345_000 || f.returned[0].WalletID != "w1" {
@@ -152,7 +159,7 @@ func TestReconcileSettledNeverReturns(t *testing.T) {
 	f.clock = f.clock.Add(2 * time.Minute)
 	f.pass()
 	f.states[reconHashA] = lnbits.PaymentStateSettled
-	if res := f.pass(); res.Settled != 1 || res.Returned != 0 {
+	if res := f.passLater(); res.Settled != 1 || res.Returned != 0 {
 		t.Fatalf("settled: %+v", res)
 	}
 	f.pass()
@@ -171,12 +178,12 @@ func TestReconcileUnsureLeavesPaymentAlone(t *testing.T) {
 	f.states[reconHashB] = lnbits.PaymentStateUnknown
 	f.clock = f.clock.Add(2 * time.Minute)
 	for i := 0; i < 3; i++ {
-		if res := f.pass(); res.Pending != 2 || res.Returned != 0 {
+		if res := f.passLater(); res.Pending != 2 || res.Returned != 0 {
 			t.Fatalf("pass %d: %+v", i, res)
 		}
 	}
 	f.lookupErr = errors.New("lnbits down")
-	if res := f.pass(); res.Pending != 2 {
+	if res := f.passLater(); res.Pending != 2 {
 		t.Fatalf("lookup error: %+v", res)
 	}
 	if len(f.returned) != 0 || !f.tracked("w1", reconHashA) || !f.tracked("w2", reconHashB) {
@@ -336,8 +343,8 @@ func TestReconcileToldPendingFollowsUp(t *testing.T) {
 	}
 
 	f.states[reconHashA] = lnbits.PaymentStateSettled
-	f.pass()
-	f.pass()
+	f.passLater()
+	f.passLater()
 	if len(f.delivered) != 1 || len(f.returned) != 0 || f.tracked("w1", reconHashA) {
 		t.Errorf("delivered %d, returned %d, tracked %v", len(f.delivered), len(f.returned), f.tracked("w1", reconHashA))
 	}
@@ -485,8 +492,8 @@ func TestReconcileAgainstFakeLNbits(t *testing.T) {
 	ln.mu.Lock()
 	ln.nodeFailed = true
 	ln.mu.Unlock()
-	f.pass()
-	f.pass()
+	f.passLater()
+	f.passLater()
 	if len(f.returned) != 1 || f.returned[0].AmountMsat != 250_000_000 {
 		t.Fatalf("returned = %+v", f.returned)
 	}
@@ -525,5 +532,138 @@ func TestReconcileAgainstFakeLNbitsSettled(t *testing.T) {
 	f.pass()
 	if len(f.returned) != 0 || ln.balanceMsat != 50_000_000 {
 		t.Errorf("settled payment: returned %v, balance %d", f.returned, ln.balanceMsat)
+	}
+}
+
+// Sending the same invoice again while an earlier attempt is followed keeps
+// that attempt's record: the user it was promised to still hears the outcome.
+func TestReconcileDuplicateAttemptKeepsRecord(t *testing.T) {
+	f := newReconFixture(t)
+	f.send("w1", reconHashA, 7_000_000)
+	markToldPending(f.r.db, "w1", reconHashA)
+	created := f.clock
+
+	f.clock = f.clock.Add(time.Minute)
+	if f.r.Track("w1", reconHashA, 7_000_000) {
+		t.Fatal("a second attempt replaced the open record")
+	}
+	p := &PaymentWatch{WalletID: "w1", PaymentHash: reconHashA}
+	if err := f.r.db.Get(p); err != nil {
+		t.Fatal(err)
+	}
+	if !p.ToldPending || p.PayErrored || !p.CreatedAt.Equal(created) {
+		t.Fatalf("record changed by the duplicate attempt: %+v", p)
+	}
+
+	f.states[reconHashA] = lnbits.PaymentStateFailed
+	f.passLater()
+	if len(f.returned) != 1 || paymentEventMessage(f.returned[0], paymentEventReturned) == "" {
+		t.Errorf("the original payment's failure was not told: %+v", f.returned)
+	}
+}
+
+// New payments are looked at before ones that stayed pending through many
+// passes, and a payment that stays pending is looked up less and less often.
+func TestReconcileNewPaymentsFirst(t *testing.T) {
+	f := newReconFixture(t)
+	for i := 0; i < paymentChecksPerPass+5; i++ {
+		hash := fmt.Sprintf("%064x", i+1)
+		f.send("w1", hash, 1000)
+		f.states[hash] = lnbits.PaymentStatePending
+	}
+	// Many passes: these become long-pending.
+	for i := 0; i < 8; i++ {
+		f.passLater()
+	}
+	f.send("w2", reconHashB, 1000)
+	f.states[reconHashB] = lnbits.PaymentStateFailed
+	f.clock = f.clock.Add(2 * time.Minute)
+	if res := f.pass(); res.Returned != 1 {
+		t.Fatalf("new payment not checked first: %+v, %d lookups", res, f.checks[reconHashB])
+	}
+
+	if got := []time.Duration{recheckAfter(1), recheckAfter(2), recheckAfter(3), recheckAfter(20)}; got[0] != time.Minute || got[1] != 2*time.Minute || got[2] != 4*time.Minute || got[3] != paymentRecheckMax {
+		t.Errorf("recheckAfter = %v", got)
+	}
+	// A pending payment is not looked up again before its next check is due.
+	g := newReconFixture(t)
+	g.send("w1", reconHashA, 1000)
+	g.states[reconHashA] = lnbits.PaymentStatePending
+	g.clock = g.clock.Add(2 * time.Minute)
+	g.pass()
+	g.clock = g.clock.Add(30 * time.Second)
+	g.pass()
+	if g.checks[reconHashA] != 1 {
+		t.Errorf("looked up %d times within a minute, want 1", g.checks[reconHashA])
+	}
+}
+
+// A final outcome a P2P transfer takes is not told by the job as well.
+func TestReconcileHandsOffToSender(t *testing.T) {
+	for _, state := range []lnbits.PaymentState{lnbits.PaymentStateFailed, lnbits.PaymentStateSettled} {
+		f := newReconFixture(t)
+		var handed []lnbits.PaymentState
+		f.r.handOff = func(u *lnbits.User, p PaymentWatch, s lnbits.PaymentSettlement) bool {
+			handed = append(handed, s.State)
+			return true
+		}
+		f.send("w1", reconHashA, 1000)
+		markToldPending(f.r.db, "w1", reconHashA)
+		f.states[reconHashA] = lnbits.PaymentStatePending
+		f.clock = f.clock.Add(2 * time.Minute)
+		f.pass()
+		if len(handed) != 0 {
+			t.Fatalf("%s: a pending payment was handed off", state)
+		}
+		f.states[reconHashA] = state
+		f.passLater()
+		if len(handed) != 1 || len(f.returned)+len(f.delivered) != 0 || f.tracked("w1", reconHashA) {
+			t.Errorf("%s: handed %v, returned %d, delivered %d, tracked %v", state, handed, len(f.returned), len(f.delivered), f.tracked("w1", reconHashA))
+		}
+	}
+}
+
+// A P2P invoice transfer left in flight that then fails gets one failure
+// message, whether the job or a client poll finds the failure first.
+func TestReconcileP2PInFlightFailsOnce(t *testing.T) {
+	withP2PConfig(t)
+	bot := p2pTestBot(t)
+	tgSends := fakeBackends(t, bot, `{"paid": false, "status": "failed", "details": {"status": "failed"}}`)
+	hash := strings.Repeat("ab", 32)
+	tr := &P2PTransfer{Base: storage.New(storage.ID(newP2PID())), Kind: P2PKindInvoice, Status: P2PProcessing,
+		FromTelegramID: 111, PaymentHash: hash, Amount: 100000, IdempotencyKey: "reconcile-p2p"}
+	if err := bot.p2pSave(tr); err != nil {
+		t.Fatal(err)
+	}
+	if !bot.p2pLockInvoice(tr) {
+		t.Fatal("could not lock the invoice")
+	}
+
+	r := bot.newPaymentReconciler(time.Minute)
+	clock := time.Now()
+	r.now = func() time.Time { return clock }
+	var told int
+	r.tell = func(*lnbits.User, PaymentWatch, paymentEvent) { told++ }
+	r.Track("w1", hash, 100_000_000)
+	r.Sent("w1", hash, false)
+	from, err := GetUserByTelegramID(111, *bot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bot.p2pMarkInFlight(from, tr) // the settlement wait ran out
+	sendsBefore := tgSends.Load()
+
+	clock = clock.Add(5 * time.Minute)
+	if res := r.pass(context.Background()); res.Returned != 1 {
+		t.Fatalf("pass: %+v", res)
+	}
+	got, _ := bot.P2PGet(tr.ID)
+	if got.Status != P2PFailed {
+		t.Errorf("transfer %s after the job saw it fail, want failed", got.Status)
+	}
+	bot.Bunt.DeleteKey("p2p-check:" + tr.ID)
+	bot.P2PRefresh(got) // the client polls afterwards
+	if told != 0 || tgSends.Load()-sendsBefore != 1 {
+		t.Errorf("job notices %d, Telegram messages %d; want 0 and 1", told, tgSends.Load()-sendsBefore)
 	}
 }

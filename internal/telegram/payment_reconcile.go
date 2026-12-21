@@ -39,9 +39,16 @@ import (
 //     them it was delivered.
 //   - pending for paymentStillPendingAfter after the user was told it was on
 //     its way: tell them once that it is still being delivered.
-//   - pending, unknown, or lookup error: keep it and ask again next time.
+//   - pending, unknown, or lookup error: keep it and ask again later, backing
+//     off for a payment that stays pending, so new payments are looked at
+//     first and long-stuck ones (stuck HTLCs, hold invoices) cannot crowd
+//     them out of a pass.
 //   - not found: lnbits never recorded it, so nothing was debited. Forget it
 //     once it is old enough that the pay request cannot still be arriving.
+//
+// A payment whose sender still follows it (a P2P transfer left in flight) gets
+// its final outcome through that transfer instead, so the user hears one
+// message, from the transfer.
 //
 // Running a pass twice is a no-op for anything already resolved: the record
 // is gone, and the notice is claimed once per payment.
@@ -54,9 +61,15 @@ const (
 	// dropped. lnbits writes the pending row before it calls the node, so by
 	// then the pay request was rejected and nothing was debited.
 	paymentForgetMissingAfter = 10 * time.Minute
-	// paymentChecksPerPass caps lookups per pass. Each one also counts toward
-	// the lnbits rate limit shared with live settlement checks.
-	paymentChecksPerPass = 30
+	// paymentChecksPerPass caps lookups per pass. The job has its own lnbits
+	// rate limit (one lookup per lnbits.ReconcileLookupEvery), so a full pass
+	// takes about 80s.
+	paymentChecksPerPass = 20
+	// paymentRecheckFirst and paymentRecheckMax bound the wait before a
+	// payment that is still pending is looked up again: it doubles from the
+	// first to the max with each lookup.
+	paymentRecheckFirst = time.Minute
+	paymentRecheckMax   = 30 * time.Minute
 	// paymentStillPendingAfter is when a user who was told their payment is
 	// on its way hears that it is still being delivered.
 	paymentStillPendingAfter = 10 * time.Minute
@@ -86,6 +99,13 @@ type PaymentWatch struct {
 	// ToldPending is set when the command told the user the payment is on its
 	// way, so the job owes them the outcome.
 	ToldPending bool `json:"told_pending,omitempty"`
+	// P2PTransferID is the P2P transfer that sent the payment, once it went
+	// in flight. That transfer tells the user the outcome.
+	P2PTransferID string `json:"p2p_transfer_id,omitempty"`
+	// Checks counts lookups that left the payment open; NextCheckAt is when
+	// it may be looked up again (zero: at once).
+	Checks      int       `json:"checks,omitempty"`
+	NextCheckAt time.Time `json:"next_check_at,omitempty"`
 }
 
 // paymentEvent is something the job tells a user about.
@@ -111,12 +131,55 @@ func (r *paymentReconciler) claim(p PaymentWatch, e paymentEvent) (bool, error) 
 // tracked (the job is off, or the payment already resolved), in which case
 // nothing will follow up.
 func markToldPending(db *storage.DB, walletID, hash string) bool {
-	p := &PaymentWatch{WalletID: walletID, PaymentHash: hash}
-	if db == nil || db.Get(p) != nil {
+	return updateWatch(db, walletID, hash, func(p *PaymentWatch) { p.ToldPending = true })
+}
+
+// markFollowedByP2P records that P2P transfer id sent the payment and will
+// tell the user its outcome.
+func markFollowedByP2P(db *storage.DB, walletID, hash, id string) bool {
+	return updateWatch(db, walletID, hash, func(p *PaymentWatch) { p.P2PTransferID = id })
+}
+
+// updateWatch changes the record for walletID and hash with fn, in one
+// transaction so concurrent updates (the pass, the command that sent the
+// payment) never undo each other. It keeps the record's expiry and reports
+// false when the payment is not tracked.
+func updateWatch(db *storage.DB, walletID, hash string, fn func(*PaymentWatch)) bool {
+	if db == nil {
 		return false
 	}
-	p.ToldPending = true
-	return db.SetWithTTL(p, paymentWatchTTL) == nil
+	key := paymentWatchKey(walletID, hash)
+	updated := false
+	err := db.Update(func(tx *buntdb.Tx) error {
+		v, err := tx.Get(key)
+		if err == buntdb.ErrNotFound {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		var p PaymentWatch
+		if err := json.Unmarshal([]byte(v), &p); err != nil {
+			return err
+		}
+		fn(&p)
+		b, err := json.Marshal(&p)
+		if err != nil {
+			return err
+		}
+		ttl, err := tx.TTL(key)
+		if err != nil || ttl <= 0 {
+			ttl = paymentWatchTTL
+		}
+		if _, _, err := tx.Set(key, string(b), &buntdb.SetOptions{Expires: true, TTL: ttl}); err != nil {
+			return err
+		}
+		updated = true
+		return nil
+	})
+	if err != nil {
+		log.Errorf("[payment reconcile] could not update %s: %v", key, err)
+	}
+	return err == nil && updated
 }
 
 // ready reports whether the payment is old enough to check: the caller that
@@ -126,6 +189,24 @@ func (p PaymentWatch) ready(now time.Time, minAge time.Duration) bool {
 		return now.Sub(p.CreatedAt) >= paymentUnsentCheckAfter
 	}
 	return now.Sub(p.SentAt) >= minAge
+}
+
+// due reports whether the payment should be looked up in this pass.
+func (p PaymentWatch) due(now time.Time, minAge time.Duration) bool {
+	return p.ready(now, minAge) && !now.Before(p.NextCheckAt)
+}
+
+// recheckAfter is how long to wait before looking a payment up again after
+// its checks-th lookup left it open.
+func recheckAfter(checks int) time.Duration {
+	d := paymentRecheckFirst
+	for i := 1; i < checks && d < paymentRecheckMax; i++ {
+		d *= 2
+	}
+	if d > paymentRecheckMax {
+		d = paymentRecheckMax
+	}
+	return d
 }
 
 func paymentWatchKey(walletID, hash string) string {
@@ -141,37 +222,50 @@ type paymentReconciler struct {
 	db *storage.DB
 	// check looks a payment up in lnbits and makes lnbits re-check it with
 	// the node. found is false only on a 404.
-	check func(w lnbits.Wallet, hash string) (s lnbits.PaymentSettlement, found bool, err error)
+	check func(ctx context.Context, w lnbits.Wallet, hash string) (s lnbits.PaymentSettlement, found bool, err error)
 	// user returns the bot user that owns walletID, or nil if there is none.
 	user func(walletID string) (*lnbits.User, error)
 	// tell runs once per payment attempt and event: refresh the balance and
 	// tell the user.
 	tell func(u *lnbits.User, p PaymentWatch, e paymentEvent)
+	// handOff gives a final outcome to the sender that still follows the
+	// payment (a P2P transfer), which tells the user itself. It reports
+	// whether one took it. Nil: none ever does.
+	handOff func(u *lnbits.User, p PaymentWatch, s lnbits.PaymentSettlement) bool
 	// minAge leaves a payment to the caller still waiting on it: a payment is
 	// checked only this long after its pay request returned.
 	minAge time.Duration
 	now    func() time.Time
 }
 
-// Track implements lnbits.PaymentTracker.
-func (r *paymentReconciler) Track(walletID, hash string, amountMsat int64) {
+// Track implements lnbits.PaymentTracker. An open record for the same wallet
+// and hash is kept as it is: it belongs to an earlier attempt the user may
+// have been promised a follow-up on, and lnbits refuses to pay a hash it is
+// still paying, so the new attempt is not the live one.
+func (r *paymentReconciler) Track(walletID, hash string, amountMsat int64) bool {
 	p := &PaymentWatch{WalletID: walletID, PaymentHash: hash, AmountMsat: amountMsat, CreatedAt: r.now().UTC()}
-	if err := r.db.SetWithTTL(p, paymentWatchTTL); err != nil {
-		log.Errorf("[payment reconcile] could not track %s: %v", hash, err)
+	b, err := json.Marshal(p)
+	if err != nil {
+		return false
 	}
+	_, created, err := r.db.GetOrSet(p.Key(), string(b), paymentWatchTTL)
+	if err != nil {
+		log.Errorf("[payment reconcile] could not track %s: %v", hash, err)
+		return false
+	}
+	if !created {
+		log.Infof("[payment reconcile] payment %s of wallet %s is already followed; keeping the earlier attempt's record", hash, walletID)
+	}
+	return created
 }
 
 // Sent implements lnbits.PaymentTracker.
 func (r *paymentReconciler) Sent(walletID, hash string, errored bool) {
-	p := &PaymentWatch{WalletID: walletID, PaymentHash: hash}
-	if err := r.db.Get(p); err != nil {
-		return // already resolved, or never tracked
-	}
-	p.SentAt = r.now().UTC()
-	p.PayErrored = errored
-	if err := r.db.SetWithTTL(p, paymentWatchTTL); err != nil {
-		log.Errorf("[payment reconcile] could not mark %s sent: %v", hash, err)
-	}
+	now := r.now().UTC()
+	updateWatch(r.db, walletID, hash, func(p *PaymentWatch) {
+		p.SentAt = now
+		p.PayErrored = errored
+	})
 }
 
 // Resolved implements lnbits.PaymentTracker.
@@ -181,7 +275,9 @@ func (r *paymentReconciler) Resolved(walletID, hash string) {
 	}
 }
 
-// open lists tracked payments, oldest first.
+// open lists tracked payments in the order to check them: fewest lookups
+// first, so new payments are looked at before ones that stayed pending
+// through many passes, then oldest first.
 func (r *paymentReconciler) open() []PaymentWatch {
 	var out []PaymentWatch
 	r.db.View(func(tx *buntdb.Tx) error {
@@ -193,8 +289,12 @@ func (r *paymentReconciler) open() []PaymentWatch {
 			return true
 		})
 	})
-	// AscendKeys walks in key order; check the oldest payments first.
-	sort.SliceStable(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Checks != out[j].Checks {
+			return out[i].Checks < out[j].Checks
+		}
+		return out[i].CreatedAt.Before(out[j].CreatedAt)
+	})
 	return out
 }
 
@@ -211,7 +311,7 @@ func (r *paymentReconciler) pass(ctx context.Context) reconcileResult {
 		if ctx.Err() != nil || res.Checked >= paymentChecksPerPass {
 			break
 		}
-		if !p.ready(now, r.minAge) {
+		if !p.due(now, r.minAge) {
 			continue
 		}
 		age := now.Sub(p.CreatedAt)
@@ -227,8 +327,15 @@ func (r *paymentReconciler) pass(ctx context.Context) reconcileResult {
 			res.Forgotten++
 			continue
 		}
+		s, found, err := r.check(ctx, *u.Wallet, p.PaymentHash)
+		if err != nil && ctx.Err() != nil {
+			break // shutting down: no lookup happened
+		}
 		res.Checked++
-		s, found, err := r.check(*u.Wallet, p.PaymentHash)
+		final := err == nil && found && (s.State == lnbits.PaymentStateSettled || s.State == lnbits.PaymentStateFailed)
+		if !final && !(err == nil && !found && age >= paymentForgetMissingAfter) {
+			r.recheckLater(p)
+		}
 		switch {
 		case err != nil:
 			res.Pending++
@@ -238,6 +345,14 @@ func (r *paymentReconciler) pass(ctx context.Context) reconcileResult {
 				res.Forgotten++
 			} else {
 				res.Pending++
+			}
+		case final && r.handOff != nil && r.handOff(u, p, s):
+			// The P2P transfer that sent it told the user.
+			r.Resolved(p.WalletID, p.PaymentHash)
+			if s.State == lnbits.PaymentStateSettled {
+				res.Settled++
+			} else {
+				res.Returned++
 			}
 		case s.State == lnbits.PaymentStateSettled:
 			claimed := false
@@ -285,6 +400,15 @@ func (r *paymentReconciler) pass(ctx context.Context) reconcileResult {
 	return res
 }
 
+// recheckLater counts a lookup that left p open and schedules the next one.
+func (r *paymentReconciler) recheckLater(p PaymentWatch) {
+	next := r.now().UTC()
+	updateWatch(r.db, p.WalletID, p.PaymentHash, func(w *PaymentWatch) {
+		w.Checks++
+		w.NextCheckAt = next.Add(recheckAfter(w.Checks))
+	})
+}
+
 // run checks once now, then every interval until ctx is done.
 func (r *paymentReconciler) run(ctx context.Context, interval time.Duration) {
 	t := time.NewTicker(interval)
@@ -319,10 +443,41 @@ func (bot *TipBot) newPaymentReconciler(minAge time.Duration) *paymentReconciler
 			}
 			return u, nil
 		},
-		tell:   bot.tellPaymentEvent,
-		minAge: minAge,
-		now:    time.Now,
+		tell:    bot.tellPaymentEvent,
+		handOff: bot.p2pTakeOutcome,
+		minAge:  minAge,
+		now:     time.Now,
 	}
+}
+
+// p2pTakeOutcome gives a payment's final outcome to the P2P transfer that
+// sent it, if one did and still follows it, so the user hears it once, from
+// the transfer. It reports whether the payment was a P2P transfer's.
+func (bot *TipBot) p2pTakeOutcome(u *lnbits.User, p PaymentWatch, s lnbits.PaymentSettlement) bool {
+	id := p.P2PTransferID
+	if id == "" {
+		// An invoice transfer holds its invoice's lock until it ends.
+		bot.Bunt.View(func(tx *buntdb.Tx) error {
+			id, _ = tx.Get(p2pInvoiceLock(p.PaymentHash))
+			return nil
+		})
+	}
+	if id == "" || u.Telegram == nil {
+		return false
+	}
+	t, err := bot.P2PGet(id)
+	if err != nil || t.FromTelegramID != u.Telegram.ID || t.settlementHash() != p.PaymentHash {
+		return false
+	}
+	if !p2pFinal(t.Status) {
+		bot.p2pApplySettlement(u, t, s)
+	}
+	if s.State == lnbits.PaymentStateFailed {
+		if _, err := bot.GetUserBalance(u); err != nil {
+			log.Warnf("[payment reconcile] could not refresh balance of wallet %s: %v", p.WalletID, err)
+		}
+	}
+	return true
 }
 
 // tellPaymentEvent refreshes the user's cached balance when the payment
