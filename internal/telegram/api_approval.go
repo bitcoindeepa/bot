@@ -202,9 +202,12 @@ func (bot *TipBot) approveAPITransactionHandler(ctx intercept.Context) (intercep
 	setPendingTxStatus(approvalData.TransactionID, storage.TxStatusApproved, approver)
 	// Record the transfer's hash before it is paid, so /api/v1/send/status can
 	// find out the outcome even if the bot stops while paying.
-	t.OnInvoice = func(inv lnbits.Invoice) {
-		setPendingTxPaymentHash(approvalData.TransactionID, inv.PaymentHash)
+	t.OnInvoice = func(inv lnbits.Invoice) error {
+		if err := setPendingTxPaymentHash(approvalData.TransactionID, inv.PaymentHash); err != nil {
+			return err
+		}
 		setPendingTxStatus(approvalData.TransactionID, storage.TxStatusInFlight, approver)
+		return nil
 	}
 
 	success, err := t.Send()
@@ -305,10 +308,11 @@ func setPendingTxStatus(transactionID, status, actor string) {
 }
 
 // setPendingTxPaymentHash records the hash of an approved internal transfer.
-func setPendingTxPaymentHash(transactionID, paymentHash string) {
-	if storage.SetPendingTxPaymentHashFn != nil {
-		storage.SetPendingTxPaymentHashFn(transactionID, paymentHash)
+func setPendingTxPaymentHash(transactionID, paymentHash string) error {
+	if storage.SetPendingTxPaymentHashFn == nil {
+		return nil
 	}
+	return storage.SetPendingTxPaymentHashFn(transactionID, paymentHash)
 }
 
 // executeApprovedInvoicePayment pays an approved bolt11 invoice externally via lnbits.

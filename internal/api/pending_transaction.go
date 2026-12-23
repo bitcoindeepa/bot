@@ -257,15 +257,25 @@ func currentApprovalStatus(bot *telegram.TipBot, pt *PendingTransaction) string 
 	if pt.Status == StatusApproved || pt.Status == StatusInFlight {
 		stuck := pt.ApprovalTime != nil && time.Since(*pt.ApprovalTime) > approvalStuckAfter
 		outcome := ""
-		if pt.PaymentHash == "" {
-			if stuck {
-				outcome = StatusFailed // stopped before there was an invoice to pay
+		var row *telegram.Transaction
+		var err error
+		if pt.PaymentHash != "" {
+			row, err = bot.SendByHash(pt.PaymentHash)
+		} else if stuck {
+			// Both approve paths store the hash before paying and don't pay
+			// if they can't. Admin approvals from before that are found by
+			// the TX ID in their memo.
+			if row, err = bot.AdminApprovedSend(pt.FromUser, pt.ID); err == nil && row != nil {
+				pt.PaymentHash = row.Invoice.PaymentHash
 			}
-		} else if row, err := bot.SendByHash(pt.PaymentHash); err != nil {
+		}
+		if err != nil {
 			log.Warnf("[api/send] Could not load the transfer of %s: %v", pt.ID, err)
 		} else if row == nil {
 			if stuck {
-				outcome = StatusFailed // the row is saved before paying
+				// No hash: it stopped before there was an invoice to pay. A
+				// hash but no row: the row is saved before paying.
+				outcome = StatusFailed
 			}
 		} else {
 			switch bot.ResolveSend(pt.FromUser, row) {
@@ -357,7 +367,7 @@ func (pt *PendingTransaction) Reject(rejectedBy string) error {
 
 // Execute marks the transaction as executed (actually processed)
 func (pt *PendingTransaction) Execute() error {
-	if pt.Status != StatusApproved {
+	if pt.Status != StatusApproved && pt.Status != StatusInFlight {
 		return fmt.Errorf("transaction cannot be executed: status=%s", pt.Status)
 	}
 
@@ -406,21 +416,23 @@ func LoadPendingTransaction(id string, bot *telegram.TipBot) (*PendingTransactio
 // RegisterUpdatePendingTxHook sets the storage-level hook so the telegram
 // package can update PendingTransaction status without an import cycle.
 func RegisterUpdatePendingTxHook(bot *telegram.TipBot) {
-	storage.SetPendingTxPaymentHashFn = func(id, paymentHash string) {
+	storage.SetPendingTxPaymentHashFn = func(id, paymentHash string) error {
 		if paymentHash == "" {
-			return
+			return errors.New("no payment hash to record")
 		}
 		pt := &PendingTransaction{Base: storage.New(storage.ID(id))}
 		sn, err := pt.Get(pt, bot.Bunt)
 		if err != nil {
 			log.Warnf("[pending tx hook] could not load %s: %v", id, err)
-			return
+			return err
 		}
 		ptx := sn.(*PendingTransaction)
 		ptx.PaymentHash = paymentHash
 		if err := ptx.Set(ptx, bot.Bunt); err != nil {
 			log.Errorf("[pending tx hook] could not save payment hash for %s: %v", id, err)
+			return err
 		}
+		return nil
 	}
 	storage.UpdatePendingTxStatusFn = func(id, status, actor string) {
 		pt := &PendingTransaction{Base: storage.New(storage.ID(id))}

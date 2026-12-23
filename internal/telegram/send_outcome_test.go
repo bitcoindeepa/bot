@@ -3,6 +3,7 @@ package telegram
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -399,7 +400,7 @@ func newApprovalTest(t *testing.T, bot *TipBot, from, to *lnbits.User, memo stri
 	st, h := storage.UpdatePendingTxStatusFn, storage.SetPendingTxPaymentHashFn
 	t.Cleanup(func() { storage.UpdatePendingTxStatusFn, storage.SetPendingTxPaymentHashFn = st, h })
 	storage.UpdatePendingTxStatusFn = func(_, status, _ string) { a.status = append(a.status, status) }
-	storage.SetPendingTxPaymentHashFn = func(_, hash string) { a.hash = hash }
+	storage.SetPendingTxPaymentHashFn = func(_, hash string) error { a.hash = hash; return nil }
 	if err := CreateAPIApprovalRequest(bot, from, to, "app", 3000, memo, "pending-1", "", time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
@@ -508,5 +509,54 @@ func TestApprovalDoesNotPayBannedUser(t *testing.T) {
 	a.press()
 	if fake.sats("adm-app") != 0 {
 		t.Fatal("paid a banned user")
+	}
+}
+
+// A caller that can't record the transfer's hash first stops the payment.
+func TestOnInvoiceErrorDoesNotPay(t *testing.T) {
+	bot, fake, alice, app := sendTestBot(t)
+	var pays atomic.Int32
+	hookLNbits(t, bot, fake, func(w http.ResponseWriter, r *http.Request, next http.Handler) {
+		if isPayBy(r, "adm-alice") {
+			pays.Add(1)
+		}
+		next.ServeHTTP(w, r)
+	})
+	tx := NewTransaction(bot, alice, app, 100)
+	tx.OnInvoice = func(lnbits.Invoice) error { return errors.New("store down") }
+	if ok, err := tx.Send(); ok || err == nil || errors.Is(err, ErrSendUnresolved) {
+		t.Fatalf("Send = %v, %v; want a plain failure", ok, err)
+	}
+	if pays.Load() != 0 || fake.sats("adm-app") != 0 {
+		t.Fatalf("paid %d times, app has %d", pays.Load(), fake.sats("adm-app"))
+	}
+}
+
+// A transfer saved as "paying" that LNbits doesn't know after the grace time
+// is not sent, unless this process is still paying it.
+func TestResolveSendWaitsForALivePay(t *testing.T) {
+	bot, _, alice, app := sendTestBot(t)
+	hash := strings.Repeat("ab", 32)
+	row := NewTransaction(bot, alice, app, 100)
+	row.Time, row.PayState, row.Invoice.PaymentHash = time.Now().Add(-time.Hour), payStatePaying, hash
+	if err := bot.DB.Transactions.Create(row).Error; err != nil {
+		t.Fatal(err)
+	}
+	done := markPaying(hash)
+	if s := bot.ResolveSend(alice, row); s != SendUnresolved {
+		t.Fatalf("while paying: %v, want unresolved", s)
+	}
+	if row.PayState != payStatePaying {
+		t.Fatalf("row changed while paying: %q", row.PayState)
+	}
+	// A second payer of the same hash finishing doesn't clear the first.
+	markPaying(hash)()
+	if s := bot.ResolveSend(alice, row); s != SendUnresolved {
+		t.Fatalf("first payer still paying: %v, want unresolved", s)
+	}
+	done()
+	done() // calling it twice changes nothing
+	if s := bot.ResolveSend(alice, row); s != SendNotSent {
+		t.Fatalf("after paying: %v, want not sent", s)
 	}
 }

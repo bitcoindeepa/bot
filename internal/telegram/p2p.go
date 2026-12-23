@@ -569,9 +569,9 @@ func (bot *TipBot) p2pSendInternal(from *lnbits.User, t *P2PTransfer) {
 	}
 	tx := NewTransaction(bot, from, to, t.Amount, TransactionType(txType))
 	tx.Memo = memo
-	tx.OnInvoice = func(inv lnbits.Invoice) {
+	tx.OnInvoice = func(inv lnbits.Invoice) error {
 		t.InternalPaymentHash = inv.PaymentHash
-		bot.p2pSave(t)
+		return bot.p2pSave(t)
 	}
 	ok, err := tx.Send()
 	if ok && err == nil {

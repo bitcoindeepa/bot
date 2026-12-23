@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/LightningTipBot/LightningTipBot/internal/dca"
@@ -35,6 +36,44 @@ const (
 
 // sendCheckDelay is the pause between two lookups; a variable for tests.
 var sendCheckDelay = time.Second
+
+// payingNow counts, per payment hash, the payments this process is making
+// right now (Pay can block for as long as the pay timeout, 24h by default).
+// Rows saved as "paying" stay unresolved while their hash is here, so the
+// grace rule in ResolveSend only applies to payments nobody is paying any
+// more, for example after a restart. The bot runs as one process, so this
+// covers every payer.
+var payingNow = struct {
+	sync.Mutex
+	n map[string]int
+}{n: map[string]int{}}
+
+// markPaying records that this process is paying hash, until the returned
+// function is called.
+func markPaying(hash string) (done func()) {
+	if hash == "" {
+		return func() {}
+	}
+	payingNow.Lock()
+	payingNow.n[hash]++
+	payingNow.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			payingNow.Lock()
+			defer payingNow.Unlock()
+			if payingNow.n[hash]--; payingNow.n[hash] <= 0 {
+				delete(payingNow.n, hash)
+			}
+		})
+	}
+}
+
+func isPaying(hash string) bool {
+	payingNow.Lock()
+	defer payingNow.Unlock()
+	return payingNow.n[hash] > 0
+}
 
 // checkSendOutcome finds out what happened to a payment whose Pay call returned
 // payErr. nil means it settled, an ErrSendUnresolved that nobody knows, and
@@ -82,6 +121,9 @@ func (bot *TipBot) ResolveSend(from *lnbits.User, row *Transaction) SendState {
 		return SendNotSent
 	case from == nil || from.Wallet == nil:
 		return SendUnresolved
+	case isPaying(row.Invoice.PaymentHash):
+		// Still being paid here: the payer records the outcome.
+		return SendUnresolved
 	}
 	s, found, err := bot.Client.PriorPayment(*from.Wallet, row.Invoice.PaymentHash)
 	switch {
@@ -118,6 +160,32 @@ func (bot *TipBot) recordSendOutcome(hash string, settled bool) {
 	if err != nil {
 		log.Errorf("[Send] Could not record the outcome of %s: %v", hash, err)
 	}
+}
+
+// AdminApprovedSend returns from's transfer that an operator approved for
+// pending transaction id through the admin API, or nil. Approvals made before their
+// hash was recorded up front can only be found by the "TX ID: <id>" in their
+// memo.
+func (bot *TipBot) AdminApprovedSend(from *lnbits.User, id string) (*Transaction, error) {
+	if id == "" || from == nil {
+		return nil, nil
+	}
+	tag := "%TX ID: " + escapeLike(id)
+	// Rows from before account IDs only have the sender's Telegram ID.
+	sender := bot.DB.Transactions.Where("from_account = ?", AccountIDOf(from))
+	if tg := TelegramIDOf(from); tg > 0 {
+		sender = sender.Or("from_id = ?", tg)
+	}
+	var rows []Transaction
+	err := bot.DB.Transactions.
+		Where("type = ?", "api_send_admin_approved").
+		Where(sender).
+		Where("(memo LIKE ? ESCAPE '\\' OR memo LIKE ? ESCAPE '\\')", tag, tag+" Memo: %").
+		Order("id DESC").Limit(1).Find(&rows).Error
+	if err != nil || len(rows) == 0 {
+		return nil, err
+	}
+	return &rows[0], nil
 }
 
 // SendByHash returns the recorded transfer that paid hash, or nil.

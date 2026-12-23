@@ -39,8 +39,9 @@ type Transaction struct {
 	// ResolveSend. Empty on successful rows and on rows from before it existed.
 	PayState string `json:"-"`
 	// OnInvoice, if set, runs after the recipient's invoice is created and
-	// before it is paid, so a caller can record the payment hash first.
-	OnInvoice func(lnbits.Invoice) `json:"-" gorm:"-"`
+	// before it is paid, so a caller can record the payment hash first. If it
+	// returns an error, nothing is paid.
+	OnInvoice func(lnbits.Invoice) error `json:"-" gorm:"-"`
 }
 
 type TransactionOption func(t *Transaction)
@@ -144,7 +145,10 @@ func (t *Transaction) SendTransaction(bot *TipBot, from *lnbits.User, to *lnbits
 	}
 	t.Invoice = invoice
 	if t.OnInvoice != nil {
-		t.OnInvoice(invoice)
+		if err := t.OnInvoice(invoice); err != nil {
+			log.Errorf("[Send] Could not record the transfer's hash %s, not paying: %v", invoice.PaymentHash, err)
+			return false, errors.New("could not record the transaction")
+		}
 	}
 	// Record the attempt before paying, so a crash or a lost answer leaves a
 	// row with the payment hash to look up. Without it a retry could pay twice.
@@ -153,6 +157,10 @@ func (t *Transaction) SendTransaction(bot *TipBot, from *lnbits.User, to *lnbits
 		log.Errorf("[Send] Could not record the transfer from %s to %s, not paying: %v", fromUserStr, toUserStr, tx.Error)
 		return false, errors.New("could not record the transaction")
 	}
+	// While this process pays, the row stays "paying" whatever LNbits says,
+	// so ResolveSend never calls it failed under a payment still in progress.
+	unmark := markPaying(invoice.PaymentHash)
+	defer unmark()
 	// pay invoice
 	_, err = from.Wallet.Pay(lnbits.PaymentParams{Out: true, Bolt11: invoice.PaymentRequest}, bot.Client)
 	if err != nil {

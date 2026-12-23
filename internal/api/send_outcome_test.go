@@ -547,3 +547,50 @@ func TestAnalyticsUserFilters(t *testing.T) {
 		t.Errorf("history of user 0: %d, want 400", rec.Code)
 	}
 }
+
+// Admin approvals saved before the hash was recorded up front stay approved
+// with no hash. They are found by the TX ID in their memo, not called failed.
+func TestSendStatusFindsAdminApprovalWithoutHash(t *testing.T) {
+	s, f := sendService(t)
+	dca, _ := telegram.GetUserByTelegramID(111111, *s.Bot)
+	bob, _ := telegram.GetUserByTelegramID(222222, *s.Bot)
+	longAgo := time.Now().Add(-time.Hour)
+	hash := func(n int) string { return fmt.Sprintf("%064x", n) }
+	approved := func(n int) *PendingTransaction {
+		pt := NewPendingTransaction(&SendRequest{To: "222222", Amount: int64(2000 + n)}, dca, bob, "")
+		pt.Status, pt.ApprovalTime = StatusApproved, &longAgo
+		pt.SaveToDB(s.Bot)
+		return pt
+	}
+	row := func(memoID string, n int, memo string) {
+		tx := telegram.NewTransaction(s.Bot, dca, bob, 5000, telegram.TransactionType("api_send_admin_approved"))
+		tx.Time, tx.Invoice.PaymentHash, tx.PayState = longAgo, hash(n), "unknown"
+		tx.Memo = "💸 Admin-approved API Send from @dcauser to @bobuser. TX ID: " + memoID + memo
+		if err := s.Bot.DB.Transactions.Create(tx).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	paid := approved(1)
+	row(paid.ID, 1, " Memo: "+payoutMemo)
+	f.paid[hash(1)] = "dca"
+	if _, st := s.status("dca", paid.ID); st != StatusExecuted {
+		t.Errorf("paid: %s, want executed", st)
+	}
+	if pt, _ := LoadPendingTransaction(paid.ID, s.Bot); pt.PaymentHash != hash(1) {
+		t.Errorf("paid: hash %q, want %q", pt.PaymentHash, hash(1))
+	}
+
+	// Another approval whose ID starts with this one's must not match it.
+	notPaid := approved(2)
+	row(notPaid.ID, 2, "")
+	row(notPaid.ID+"0", 3, "") // newer, so a loose match would pick it
+	f.paid[hash(3)] = "dca"
+	if _, st := s.status("dca", notPaid.ID); st != StatusFailed {
+		t.Errorf("not paid: %s, want failed", st)
+	}
+
+	if _, st := s.status("dca", approved(4).ID); st != StatusFailed {
+		t.Errorf("no transfer: %s, want failed", st)
+	}
+}

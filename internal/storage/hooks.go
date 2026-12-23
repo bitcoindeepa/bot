@@ -14,8 +14,9 @@ var UpdatePendingTxStatusFn func(id, status, actor string)
 
 // SetPendingTxPaymentHashFn is set by the api package at startup, like
 // UpdatePendingTxStatusFn: it records the payment hash of an approved internal
-// send once it executed, so /api/v1/send/status returns it.
-var SetPendingTxPaymentHashFn func(id, paymentHash string)
+// send before it is paid, so /api/v1/send/status can look the payment up. An
+// error means the hash was not stored, and the send must not be paid.
+var SetPendingTxPaymentHashFn func(id, paymentHash string) error
 
 // PendingTransaction status values.
 //
