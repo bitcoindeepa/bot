@@ -348,6 +348,7 @@ func (bot *TipBot) executeApprovedInvoicePayment(ctx intercept.Context, approval
 		}
 		setPendingTxStatus(approvalData.TransactionID, storage.TxStatusFailed, approver)
 		bot.tryEditMessage(ctx.Callback().Message, fmt.Sprintf("❌ Invoice payment failed — the payment could not be routed and your %s was not sent.", thirdparty.FormatSatsWithLKR(approvalData.Amount)), &tb.ReplyMarkup{})
+		bot.Client.OutcomeReported(*from.Wallet, paymentHash, settlement)
 		return
 
 	case lnbits.PaymentStatePending, lnbits.PaymentStateUnknown:
@@ -359,6 +360,7 @@ func (bot *TipBot) executeApprovedInvoicePayment(ctx intercept.Context, approval
 	}
 
 	setPendingTxStatus(approvalData.TransactionID, storage.TxStatusExecuted, approver)
+	defer bot.Client.OutcomeReported(*from.Wallet, paymentHash, settlement)
 
 	log.Infof("[💸 api_send_approved invoice] %s paid invoice %s (%s, fee %d sat).", fromUserStr, paymentHash, thirdparty.FormatSatsWithLKR(approvalData.Amount), settlement.Fee)
 
