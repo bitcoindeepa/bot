@@ -820,6 +820,7 @@ func (s Service) sendToInvoice(w http.ResponseWriter, r *http.Request, walletID,
 		if _, serr := s.Bot.Telegram.Send(fromUser.Telegram, failureMsg); serr != nil {
 			log.Warnf("[api/send] Could not send failure notice to sender: %v", serr)
 		}
+		s.Bot.Client.OutcomeReported(*fromUser.Wallet, paymentHash, settlement)
 
 	case lnbits.PaymentStatePending, lnbits.PaymentStateUnknown:
 		log.Warnf("[api/send] ⏳ Invoice payment unresolved for %s (%d sat, hash %s, state %s): %v", fromUsername, amount, paymentHash, settlement.State, settlement.Err)
@@ -840,6 +841,7 @@ func (s Service) sendToInvoice(w http.ResponseWriter, r *http.Request, walletID,
 		if _, err := s.Bot.Telegram.Send(fromUser.Telegram, senderConfirmationMsg); err != nil {
 			log.Warnf("[api/send] Could not send confirmation to sender: %v", err)
 		}
+		s.Bot.Client.OutcomeReported(*fromUser.Wallet, paymentHash, settlement)
 	}
 
 	writeInvoiceResult(w, settlement, invoiceResponse)
@@ -916,6 +918,8 @@ func (s Service) SendPaymentStatus(w http.ResponseWriter, r *http.Request) {
 
 	// Wait briefly so a payment that is about to resolve is not reported as
 	// unknown. Callers that still get pending/unknown poll again with backoff.
+	// This only answers the API client: the sender is not told here, so the
+	// payment stays with the reconcile job, which tells them.
 	settlement := s.Bot.Client.WaitForOutgoingPayment(*fromUser.Wallet, paymentHash, paymentStatusWait)
 
 	w.Header().Set("Content-Type", "application/json")

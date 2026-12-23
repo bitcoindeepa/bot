@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strings"
 
 	"github.com/imroc/req"
 	log "github.com/sirupsen/logrus"
@@ -327,6 +328,9 @@ func (w Wallet) Pay(params PaymentParams, c *Client) (wtx Invoice, err error) {
 		"Accept":       "application/json",
 		"X-Api-Key":    w.Adminkey,
 	}
+	settled := false
+	sent := c.trackOutgoing(w, params)
+	defer func() { sent(err, settled) }()
 	resp, err := c.payClient().Post(c.url+"/api/v1/payments", adminHeader, req.BodyJSON(&params))
 	if err != nil {
 		return
@@ -337,6 +341,14 @@ func (w Wallet) Pay(params PaymentParams, c *Client) (wtx Invoice, err error) {
 		return
 	}
 
-	err = resp.ToJSON(&wtx)
+	// lnbits 0.12+ answers with the payment, including its status. An
+	// internal payment is already "success" here.
+	var out struct {
+		Invoice
+		Status string `json:"status"`
+	}
+	err = resp.ToJSON(&out)
+	wtx = out.Invoice
+	settled = err == nil && strings.EqualFold(out.Status, "success")
 	return
 }
