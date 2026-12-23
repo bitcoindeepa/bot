@@ -1,6 +1,7 @@
 package lnbits
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -21,13 +22,16 @@ type recordingTracker struct {
 	mu     sync.Mutex
 	events []trackerEvent
 	amount int64
+	// alreadyTracked makes Track report an earlier attempt is still followed.
+	alreadyTracked bool
 }
 
-func (r *recordingTracker) Track(w, h string, msat int64) {
+func (r *recordingTracker) Track(w, h string, msat int64) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.events = append(r.events, trackerEvent{"track", w, h})
 	r.amount = msat
+	return !r.alreadyTracked
 }
 func (r *recordingTracker) Sent(w, h string, errored bool) {
 	r.mu.Lock()
@@ -116,45 +120,82 @@ func TestPayTracksOnlyOutgoingInvoices(t *testing.T) {
 	}
 }
 
-// A caller that sees the payment settle or fail resolves it; one that sees it
-// still pending does not. The tracker's own lookup never resolves.
-func TestSettlementLookupsResolve(t *testing.T) {
+// Lookups never resolve a payment by themselves: only a caller that told the
+// user the outcome does, through OutcomeReported, and only a final one.
+func TestOnlyReportedOutcomesResolve(t *testing.T) {
 	tests := []struct {
 		body         string
+		state        PaymentState
 		wantResolved bool
 	}{
-		{`{"paid":true,"preimage":"6f1a2b"}`, true},
-		{`{"paid":false,"status":"failed"}`, true},
-		{`{"paid":false,"status":"pending"}`, false},
+		{`{"paid":true,"preimage":"6f1a2b"}`, PaymentStateSettled, true},
+		{`{"paid":false,"status":"failed"}`, PaymentStateFailed, true},
+		{`{"paid":false,"status":"pending"}`, PaymentStatePending, false},
 	}
 	for _, tt := range tests {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Write([]byte(tt.body))
 		}))
 		w := Wallet{ID: "w1", Inkey: "k"}
-
 		rec := &recordingTracker{}
-		Client{url: srv.URL, tracker: rec}.WaitForOutgoingPayment(w, trackerHash, 0)
-		if got := equalKinds(rec.kinds(), "resolved"); got != tt.wantResolved {
-			t.Errorf("WaitForOutgoingPayment %s: events %v", tt.body, rec.kinds())
-		}
-
-		rec = &recordingTracker{}
-		Client{url: srv.URL, tracker: rec}.PriorPayment(w, trackerHash)
-		if got := equalKinds(rec.kinds(), "resolved"); got != tt.wantResolved {
-			t.Errorf("PriorPayment %s: events %v", tt.body, rec.kinds())
-		}
-
-		rec = &recordingTracker{}
 		c := Client{url: srv.URL, tracker: rec}
-		c.CheckOutgoingPayment(w, trackerHash)
+
+		s := c.WaitForOutgoingPayment(w, trackerHash, 0)
+		c.PriorPayment(w, trackerHash)
+		c.CheckOutgoingPayment(context.Background(), w, trackerHash)
 		if got := rec.kinds(); len(got) != 0 {
-			t.Errorf("CheckOutgoingPayment %s: events %v, want none", tt.body, got)
+			t.Errorf("lookups of %s: events %v, want none", tt.body, got)
 		}
-		if c.tracker == nil {
-			t.Error("CheckOutgoingPayment removed the client's tracker")
+		if s.State != tt.state {
+			t.Errorf("%s: state %s, want %s", tt.body, s.State, tt.state)
+		}
+
+		c.OutcomeReported(w, trackerHash, s)
+		if got := equalKinds(rec.kinds(), "resolved"); got != tt.wantResolved {
+			t.Errorf("OutcomeReported %s: events %v", tt.body, rec.kinds())
 		}
 		srv.Close()
+	}
+}
+
+// A payment lnbits answers as already settled (an internal payment) is
+// resolved at once; nobody needs to follow it.
+func TestPaySettledAtOnceResolves(t *testing.T) {
+	for body, want := range map[string]string{
+		`{"payment_hash":"` + trackerHash + `","status":"success"}`: "resolved",
+		`{"payment_hash":"` + trackerHash + `","status":"pending"}`: "sent",
+		`{"payment_hash":"` + trackerHash + `"}`:                    "sent",
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusCreated)
+			w.Write([]byte(body))
+		}))
+		rec := &recordingTracker{}
+		inv, err := Wallet{ID: "w1", Adminkey: "a"}.Pay(PaymentParams{Out: true, Bolt11: trackerInvoice}, &Client{url: srv.URL, tracker: rec})
+		srv.Close()
+		if err != nil || inv.PaymentHash != trackerHash {
+			t.Errorf("%s: pay = %+v, %v", body, inv, err)
+		}
+		if got := rec.kinds(); !equalKinds(got, "track", want) {
+			t.Errorf("%s: tracker events %v, want [track %s]", body, got, want)
+		}
+	}
+}
+
+// When an earlier attempt with the same hash is still tracked, this attempt's
+// answer (lnbits refusing the duplicate) does not touch that record.
+func TestPayDuplicateAttemptLeavesRecord(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		w.Write([]byte(`{"detail":"Payment already in progress"}`))
+	}))
+	defer srv.Close()
+	rec := &recordingTracker{alreadyTracked: true}
+	if _, err := (Wallet{ID: "w1", Adminkey: "a"}).Pay(PaymentParams{Out: true, Bolt11: trackerInvoice}, &Client{url: srv.URL, tracker: rec}); err == nil {
+		t.Fatal("duplicate pay did not error")
+	}
+	if got := rec.kinds(); !equalKinds(got, "track") {
+		t.Errorf("tracker events %v, want only [track]", got)
 	}
 }
 

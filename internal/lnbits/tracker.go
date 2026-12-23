@@ -15,15 +15,18 @@ import (
 // pending check runs. A payment nobody looks up can sit pending, with the
 // sats gone from the balance, until then.
 type PaymentTracker interface {
-	// Track records an outgoing payment before it is sent.
-	Track(walletID, paymentHash string, amountMsat int64)
+	// Track records an outgoing payment before it is sent. It reports false
+	// when an earlier attempt with the same hash is still tracked: that record
+	// is kept as it is, and this attempt is not followed (lnbits refuses to
+	// pay a hash it is already paying, so it cannot be the live one).
+	Track(walletID, paymentHash string, amountMsat int64) bool
 	// Sent says the pay request returned. errored is true when it returned an
 	// error, which callers report to the user as a failed payment even though
 	// lnbits may still be paying it. A caller may still be waiting for the
 	// payment to settle.
 	Sent(walletID, paymentHash string, errored bool)
-	// Resolved says a caller saw the payment settle or fail and told the
-	// user itself, so the tracker can forget it.
+	// Resolved says the payment's final outcome is known and the user was
+	// told, or needs no telling, so the tracker can forget it.
 	Resolved(walletID, paymentHash string)
 }
 
@@ -33,11 +36,12 @@ func (c *Client) SetPaymentTracker(t PaymentTracker) {
 }
 
 // trackOutgoing records an outgoing payment of bolt11 from w and returns a
-// function to call with the pay request's error once it returns. The hash comes from the
+// function to call once the pay request returns, with its error and whether
+// lnbits answered that the payment already settled. The hash comes from the
 // invoice itself, so the payment is tracked even if the pay call never
 // returns.
-func (c *Client) trackOutgoing(w Wallet, params PaymentParams) (sent func(error)) {
-	sent = func(error) {}
+func (c *Client) trackOutgoing(w Wallet, params PaymentParams) (sent func(err error, settled bool)) {
+	sent = func(error, bool) {}
 	if c == nil || c.tracker == nil || !params.Out || params.Bolt11 == "" || w.ID == "" {
 		return
 	}
@@ -46,13 +50,29 @@ func (c *Client) trackOutgoing(w Wallet, params PaymentParams) (sent func(error)
 		return
 	}
 	t := c.tracker
-	t.Track(w.ID, inv.PaymentHash, inv.MSatoshi)
-	return func(err error) { t.Sent(w.ID, inv.PaymentHash, err != nil) }
+	if !t.Track(w.ID, inv.PaymentHash, inv.MSatoshi) {
+		// An earlier attempt is still followed. This one's answer (lnbits
+		// refusing the duplicate) must not change that record.
+		return
+	}
+	return func(err error, settled bool) {
+		if err == nil && settled {
+			// Settled inside the pay call (an internal payment): nothing to
+			// follow, and nobody was told it is on its way.
+			t.Resolved(w.ID, inv.PaymentHash)
+			return
+		}
+		t.Sent(w.ID, inv.PaymentHash, err != nil)
+	}
 }
 
-// resolved tells the tracker a caller saw paymentHash reach a final state.
-func (c Client) resolved(w Wallet, paymentHash string, s PaymentSettlement) {
-	if c.tracker == nil || w.ID == "" {
+// OutcomeReported says the caller told the user a payment's final outcome,
+// so the PaymentTracker need not. Call it only after telling the user: a
+// lookup that just answers an API client must not, or a user who was told
+// the payment is on its way never hears how it ended. Non-final states are
+// ignored.
+func (c *Client) OutcomeReported(w Wallet, paymentHash string, s PaymentSettlement) {
+	if c == nil || c.tracker == nil || w.ID == "" {
 		return
 	}
 	if s.State == PaymentStateSettled || s.State == PaymentStateFailed {
