@@ -236,6 +236,7 @@ All of these are signed as in §3 and only work while `api.send.enabled` is true
 |---|---|---|---|
 | `200` | `success: true` | Sent, with `payment_hash` (internal sends: the same as the transfer's `/usertransactions` row). Invoices also return `fee`, `preimage` | Mark the order paid; store `payment_hash` to find its history row |
 | `202` + `"status": "pending"` | `payment_hash` | Invoice payment still routing | Poll §4.3. **Don't** retry with a new invoice |
+| `202` + `"status": "pending"`, internal send | `payment_hash` | The transfer was started but its outcome isn't known yet (LNbits stopped answering) | Send the **same memo** again later, or poll §4.3. Never use a new memo |
 | `202` + `"status": "awaiting_approval"` | `message` ends with `Transaction ID: <id>` | Above `admin_approval_threshold`: waiting for an operator in Telegram | Poll §4.2 with that ID |
 | `400` | `success: false`, `message` | Rejected, nothing sent (bad recipient, limits, duplicate memo, low balance, invoice rejected) | Fix or fail the order |
 | `401` / `403` | — | Signature, timestamp, nonce or IP problem (§8.1) | Alert; don't retry blindly |
@@ -249,7 +250,9 @@ Default limits: `min_amount` 1, `max_amount` 1,000,000, `admin_approval_threshol
   "request_timestamp": "…", "expiry_time": "…" }
 ```
 
-`status` goes `pending` → `approved` → `executed`, or ends `rejected` / `expired` (after 24 h). An executed internal send has the transfer's `payment_hash` (the same as its `/usertransactions` row). An approved invoice payment can report `in_flight` with a `payment_hash`; continue with §4.3.
+`status` goes `pending` → `approved` → `executed`, or ends `rejected` / `expired` (after 24 h). An executed internal send has the transfer's `payment_hash` (the same as its `/usertransactions` row). While an approved payment is being paid, or if its outcome isn't known yet, the status is `in_flight` with a `payment_hash`; keep polling, or continue with §4.3. `failed` means nothing was sent. An internal send that can still be approved goes back to `pending` instead, and a failed one reports `expired` once its 24 h are over. Only the wallet that made the request can read its status.
+
+Repeating a request whose memo is waiting for approval returns the same `Transaction ID`.
 
 ### 4.3 `GET /api/v1/send/payment/{payment_hash}` — invoice settlement
 
@@ -272,6 +275,7 @@ Default limits: `min_amount` 1, `max_amount` 1,000,000, `admin_approval_threshol
 ```json
 {
   "success": true, "telegram_id": 123456789, "account_id": "59606dd9-7d92-5754-88de-3fc0ad8e251d",
+  "kind": "telegram",
   "balance": 5000, "balance_lkr": "…",
   "available_balance": 500, "available_balance_lkr": "…",
   "pot_balance": 4500, "pot_balance_lkr": "…",
@@ -283,6 +287,7 @@ Default limits: `min_amount` 1, `max_amount` 1,000,000, `admin_approval_threshol
 | Field | Meaning |
 |---|---|
 | `balance` | The whole wallet, **pots included** |
+| `kind` | `telegram`, or `web` for a wallet made in the app. Also in `/p2p/me`. Not set on a failure |
 | `available_balance` | What the user can spend or send right now: `balance` − `pot_balance` − sats held by the user's in-flight payments, never below 0 (the same figure a send is checked against). It's a snapshot: another payment can start right after, so a send or collect can still be refused for insufficient balance. Use it to show the balance and as an early check, and handle that refusal anyway |
 | `pot_balance` | Sats in savings pots. They stay in the same wallet but can't be moved until the user withdraws them from the pot in the bot |
 | `pots` | Each pot (`name`, `balance` in sats), oldest first; `[]` when the user has none |

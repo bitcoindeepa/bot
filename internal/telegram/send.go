@@ -3,6 +3,7 @@ package telegram
 import (
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -327,6 +328,13 @@ func (bot *TipBot) confirmSendHandler(ctx intercept.Context) (intercept.Context,
 	t.Memo = transactionMemo
 
 	success, err := t.Send()
+	if stderrors.Is(err, ErrSendUnresolved) {
+		// It may have gone through: never "failed", and no second press
+		log.Warnf("[/send] outcome of %s not known yet: %v", t.Invoice.PaymentHash, err)
+		sendData.Inactivate(sendData, bot.Bunt)
+		bot.tryEditMessage(ctx.Callback().Message, bot.unresolvedSendNotice(t), &tb.ReplyMarkup{})
+		return ctx, nil
+	}
 	if !success || err != nil {
 		// Enhanced error logging for send transaction failures
 		errmsg := fmt.Sprintf("[/send] Error: Transaction failed. %s", err.Error())

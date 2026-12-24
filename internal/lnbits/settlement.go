@@ -169,9 +169,10 @@ func (c Client) WaitForOutgoingPayment(w Wallet, paymentHash string, timeout tim
 
 // PriorPayment looks paymentHash up in w once, so a caller can tell whether the
 // wallet already paid (or is still paying) an invoice before paying it again.
-// found is false only when lnbits answers 404, i.e. the wallet has no payment
-// for this hash. Any other lookup error is returned: it says nothing about
-// whether a payment exists.
+// found is false only when lnbits itself says the wallet has no payment for this
+// hash. Any other lookup error is returned: it says nothing about whether a
+// payment exists. That includes a 404 from whatever is in front of lnbits:
+// Railway answers "Application not found" with a 404 while lnbits is stopped.
 func (c Client) PriorPayment(w Wallet, paymentHash string) (settlement PaymentSettlement, found bool, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), rateLimitGrace)
 	defer cancel()
@@ -196,14 +197,29 @@ func (c Client) lookupOnce(ctx context.Context, limiter *rate.Limiter, w Wallet,
 		return PaymentSettlement{}, false, err
 	}
 	payment, err := c.Payment(w, paymentHash)
-	var lerr Error
-	if errors.As(err, &lerr) && lerr.StatusCode == http.StatusNotFound {
+	if isPaymentNotFound(err) {
 		return PaymentSettlement{}, false, nil
 	}
 	if err != nil {
 		return PaymentSettlement{}, false, err
 	}
 	return settlementOf(payment), true, nil
+}
+
+// isPaymentNotFound reports whether err is lnbits' own "Payment does not
+// exist." answer, not just any 404.
+func isPaymentNotFound(err error) bool {
+	var lerr Error
+	return errors.As(err, &lerr) && lerr.StatusCode == http.StatusNotFound &&
+		strings.Contains(strings.ToLower(firstNonEmpty(lerr.Detail, lerr.Message)), "payment does not exist")
+}
+
+// AnsweredByLNbits reports whether a Pay error is an answer lnbits itself gave,
+// so it is done with the payment and a lookup shows the final record. After a
+// dropped connection or a gateway error lnbits may still be working on it.
+func AnsweredByLNbits(err error) bool {
+	var lerr Error
+	return errors.As(err, &lerr) && !isOutageStatus(lerr.StatusCode) && lerr.Detail != ""
 }
 
 // settlementOf turns one lnbits payment lookup into a PaymentSettlement.

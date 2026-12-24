@@ -1,8 +1,12 @@
 package api
 
 import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"regexp"
 	"time"
 
 	"github.com/LightningTipBot/LightningTipBot/internal/lnbits"
@@ -55,6 +59,19 @@ const (
 	StatusAwaitingApproval = "awaiting_approval"
 )
 
+var notInPendingID = regexp.MustCompile(`[^A-Za-z0-9_-]+`)
+
+// pendingID builds an unguessable, unique ID. It only has characters that callers
+// accept in one and that are safe in a URL.
+func pendingID(from, what string) string {
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		panic(err) // the system has no randomness: nothing safe can continue
+	}
+	return fmt.Sprintf("pending-%s-%s-%d-%s", notInPendingID.ReplaceAllString(from, ""),
+		notInPendingID.ReplaceAllString(what, ""), time.Now().Unix(), hex.EncodeToString(b))
+}
+
 // NewPendingTransaction creates a new pending transaction
 func NewPendingTransaction(req *SendRequest, fromUser, toUser *lnbits.User, clientIP string) *PendingTransaction {
 	fromUsername := ""
@@ -62,7 +79,7 @@ func NewPendingTransaction(req *SendRequest, fromUser, toUser *lnbits.User, clie
 		fromUsername = fromUser.Telegram.Username
 	}
 
-	id := fmt.Sprintf("pending-%s-%s-%d-%d", fromUsername, req.To, req.Amount, time.Now().Unix())
+	id := pendingID(fromUsername, fmt.Sprintf("%s-%d", req.To, req.Amount))
 
 	return &PendingTransaction{
 		Base:             storage.New(storage.ID(id)),
@@ -85,7 +102,7 @@ func NewPendingTransaction(req *SendRequest, fromUser, toUser *lnbits.User, clie
 
 // NewPendingInvoiceTransaction creates a new pending transaction for an external bolt11 invoice payment
 func NewPendingInvoiceTransaction(fromUsername, invoice, paymentHash string, amount int64, memo string, fromUser *lnbits.User, clientIP string) *PendingTransaction {
-	id := fmt.Sprintf("pending-%s-invoice-%s-%d", fromUsername, paymentHash, time.Now().Unix())
+	id := pendingID(fromUsername, "invoice-"+paymentHash)
 
 	return &PendingTransaction{
 		Base:             storage.New(storage.ID(id)),
@@ -165,6 +182,127 @@ func FindPendingInvoiceApproval(bot *telegram.TipBot, paymentHash string) (*Pend
 	return pt, nil
 }
 
+// memoApprovalTTL outlives the approval window and any payment that is still
+// unresolved after it.
+const memoApprovalTTL = 30 * 24 * time.Hour
+
+// memoApprovalKey is the Bunt key naming the approval a wallet's memo is waiting
+// for. Like InvoiceApprovalLock, it lasts as long as the approval, where the
+// MemoCache lock only covers one request.
+func memoApprovalKey(from *lnbits.User, memo string) string {
+	sum := sha256.Sum256([]byte(memo))
+	return fmt.Sprintf("memo-approval-%s-%x", telegram.AccountIDOf(from), sum)
+}
+
+// RecordPendingMemoApproval records that from's transfer with this memo waits for
+// the approval pendingTxID.
+func RecordPendingMemoApproval(bot *telegram.TipBot, from *lnbits.User, memo, pendingTxID string) error {
+	if memo == "" {
+		return nil
+	}
+	return bot.Bunt.Update(func(tx *buntdb.Tx) error {
+		_, _, err := tx.Set(memoApprovalKey(from, memo), pendingTxID, &buntdb.SetOptions{Expires: true, TTL: memoApprovalTTL})
+		return err
+	})
+}
+
+// FindPendingMemoApproval returns the request for this memo that can still be
+// approved or is being paid, or nil if the memo is free.
+func FindPendingMemoApproval(bot *telegram.TipBot, from *lnbits.User, memo string) (*PendingTransaction, error) {
+	if memo == "" {
+		return nil, nil
+	}
+	var id string
+	err := bot.Bunt.View(func(tx *buntdb.Tx) (err error) {
+		id, err = tx.Get(memoApprovalKey(from, memo))
+		return err
+	})
+	if errors.Is(err, buntdb.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	pt, err := LoadPendingTransaction(id, bot)
+	if errors.Is(err, buntdb.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	switch currentApprovalStatus(bot, pt) {
+	case StatusPending, StatusApproved, StatusInFlight:
+		return pt, nil
+	}
+	return nil, nil
+}
+
+// approvalStuckAfter: an approved transfer normally ends within seconds. After
+// this long the bot was stopped while paying, and the payment has to be looked up.
+const approvalStuckAfter = 3 * time.Minute
+
+// currentApprovalStatus is pt's status, brought up to date. A waiting request past
+// its window is expired. An approved internal transfer whose end was not recorded
+// is looked up, so it doesn't stay approved or in flight forever.
+//
+// StatusInFlight never becomes expired: the payment was started, so "expired"
+// would tell the caller that sats which may have moved were never sent.
+func currentApprovalStatus(bot *telegram.TipBot, pt *PendingTransaction) string {
+	if pt.Status == StatusPending && pt.IsExpired() {
+		return StatusExpired
+	}
+	if pt.PaymentType == "invoice" {
+		return pt.Status
+	}
+	if pt.Status == StatusApproved || pt.Status == StatusInFlight {
+		stuck := pt.ApprovalTime != nil && time.Since(*pt.ApprovalTime) > approvalStuckAfter
+		outcome := ""
+		var row *telegram.Transaction
+		var err error
+		if pt.PaymentHash != "" {
+			row, err = bot.SendByHash(pt.PaymentHash)
+		} else if stuck {
+			// Both approve paths store the hash before paying and don't pay
+			// if they can't. Admin approvals from before that are found by
+			// the TX ID in their memo.
+			if row, err = bot.AdminApprovedSend(pt.FromUser, pt.ID); err == nil && row != nil {
+				pt.PaymentHash = row.Invoice.PaymentHash
+			}
+		}
+		if err != nil {
+			log.Warnf("[api/send] Could not load the transfer of %s: %v", pt.ID, err)
+		} else if row == nil {
+			if stuck {
+				// No hash: it stopped before there was an invoice to pay. A
+				// hash but no row: the row is saved before paying.
+				outcome = StatusFailed
+			}
+		} else {
+			switch bot.ResolveSend(pt.FromUser, row) {
+			case telegram.SendCompleted:
+				outcome = StatusExecuted
+			case telegram.SendNotSent:
+				if stuck {
+					outcome = StatusFailed
+				}
+			}
+		}
+		if outcome != "" {
+			log.Warnf("[api/send] Approved transaction %s was %s; it is %s", pt.ID, pt.Status, outcome)
+			pt.Status = outcome
+			if err := pt.SaveToDB(bot); err != nil {
+				log.Errorf("[api/send] Could not save the status of %s: %v", pt.ID, err)
+			}
+		}
+	}
+	// Nothing was sent and nobody can approve it any more. Callers that follow
+	// internal transfers know "expired" as that end state, not "failed".
+	if pt.Status == StatusFailed && pt.IsExpired() {
+		return StatusExpired
+	}
+	return pt.Status
+}
+
 // abandonPendingTransaction marks a pending transaction failed when its
 // approval request could not be set up, so it cannot be approved later and,
 // for invoices, no longer blocks a resubmission.
@@ -229,7 +367,7 @@ func (pt *PendingTransaction) Reject(rejectedBy string) error {
 
 // Execute marks the transaction as executed (actually processed)
 func (pt *PendingTransaction) Execute() error {
-	if pt.Status != StatusApproved {
+	if pt.Status != StatusApproved && pt.Status != StatusInFlight {
 		return fmt.Errorf("transaction cannot be executed: status=%s", pt.Status)
 	}
 
@@ -278,21 +416,23 @@ func LoadPendingTransaction(id string, bot *telegram.TipBot) (*PendingTransactio
 // RegisterUpdatePendingTxHook sets the storage-level hook so the telegram
 // package can update PendingTransaction status without an import cycle.
 func RegisterUpdatePendingTxHook(bot *telegram.TipBot) {
-	storage.SetPendingTxPaymentHashFn = func(id, paymentHash string) {
+	storage.SetPendingTxPaymentHashFn = func(id, paymentHash string) error {
 		if paymentHash == "" {
-			return
+			return errors.New("no payment hash to record")
 		}
 		pt := &PendingTransaction{Base: storage.New(storage.ID(id))}
 		sn, err := pt.Get(pt, bot.Bunt)
 		if err != nil {
 			log.Warnf("[pending tx hook] could not load %s: %v", id, err)
-			return
+			return err
 		}
 		ptx := sn.(*PendingTransaction)
 		ptx.PaymentHash = paymentHash
 		if err := ptx.Set(ptx, bot.Bunt); err != nil {
 			log.Errorf("[pending tx hook] could not save payment hash for %s: %v", id, err)
+			return err
 		}
+		return nil
 	}
 	storage.UpdatePendingTxStatusFn = func(id, status, actor string) {
 		pt := &PendingTransaction{Base: storage.New(storage.ID(id))}

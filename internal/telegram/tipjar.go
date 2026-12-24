@@ -2,6 +2,7 @@ package telegram
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"strings"
 	"time"
@@ -286,6 +287,11 @@ func (bot *TipBot) acceptInlineTipjarHandler(ctx intercept.Context) (intercept.C
 		t.Memo = transactionMemo
 
 		success, err := t.Send()
+		if stderrors.Is(err, ErrSendUnresolved) {
+			log.Warnf("[tipjar] outcome of %s not known yet: %v", t.Invoice.PaymentHash, err)
+			bot.trySendMessage(from.Telegram, bot.unresolvedSendNotice(t))
+			return ctx, nil
+		}
 		if !success {
 			bot.trySendMessage(from.Telegram, Translate(ctx, "sendErrorMessage"))
 			errMsg := fmt.Sprintf("[tipjar] Transaction failed: %s", err.Error())
