@@ -269,3 +269,19 @@ func hasAPIMemo(row *Transaction, memo string) bool {
 	}
 	return strings.HasSuffix(row.Memo, "Memo: "+memo)
 }
+
+// unresolvedSendNotice is what a Telegram command tells the sender when Send
+// returned ErrSendUnresolved: the sats may have moved, so never "failed". The
+// payment job is asked to tell them the outcome (markToldPending); when it
+// can't (it is off, or the payment already resolved), they are asked to check
+// their balance before sending again.
+func (bot *TipBot) unresolvedSendNotice(t *Transaction) string {
+	amount := "Your payment"
+	if t.Amount > 0 {
+		amount = "Your payment of " + formatPaymentSats(t.Amount)
+	}
+	if markToldPending(bot.Bunt, t.FromWallet, t.Invoice.PaymentHash) {
+		return fmt.Sprintf("⏳ %s is taking longer than usual. Don't send it again: we'll tell you here when it's delivered, or if the sats come back to your balance.", amount)
+	}
+	return fmt.Sprintf("⏳ %s could not be confirmed yet and may still go through. Check /balance before you send it again.", amount)
+}

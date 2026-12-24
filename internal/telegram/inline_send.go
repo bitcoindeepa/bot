@@ -2,6 +2,7 @@ package telegram
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -242,6 +243,12 @@ func (bot *TipBot) acceptInlineSendHandler(ctx intercept.Context) (intercept.Con
 	t := NewTransaction(bot, fromUser, to, amount, TransactionType("inline send"))
 	t.Memo = transactionMemo
 	success, err := t.Send()
+	if stderrors.Is(err, ErrSendUnresolved) {
+		log.Warnf("[sendInline] outcome of %s not known yet: %v", t.Invoice.PaymentHash, err)
+		bot.tryEditMessage(c, "⏳ This payment is taking longer than usual.", &tb.ReplyMarkup{})
+		bot.trySendMessage(fromUser.Telegram, bot.unresolvedSendNotice(t))
+		return ctx, nil
+	}
 	if !success {
 		errMsg := fmt.Sprintf("[sendInline] Transaction failed: %s", err.Error())
 		log.Errorln(errMsg)

@@ -3,6 +3,7 @@ package telegram
 import (
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"strings"
 	"time"
@@ -860,6 +861,12 @@ func (bot *TipBot) shopConfirmBuyHandler(ctx intercept.Context) (intercept.Conte
 	t.Memo = transactionMemo
 
 	success, err := t.Send()
+	if stderrors.Is(err, ErrSendUnresolved) {
+		log.Warnf("[shop] outcome of %s not known yet: %v", t.Invoice.PaymentHash, err)
+		ctx.Context = context.WithValue(ctx, "callback_response", "⏳ This purchase is taking longer than usual.")
+		bot.trySendMessage(from.Telegram, bot.unresolvedSendNotice(t))
+		return ctx, nil
+	}
 	if !success || err != nil {
 		// bot.trySendMessage(c.Sender, sendErrorMessage)
 		errmsg := fmt.Sprintf("[shop] Error: Transaction failed. %s", err.Error())
