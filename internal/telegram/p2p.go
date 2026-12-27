@@ -604,6 +604,10 @@ func (bot *TipBot) p2pPayInvoice(from *lnbits.User, t *P2PTransfer) {
 // p2pApplySettlement records a payment's outcome and tells the sender. A
 // pending or unknown outcome moves the transfer to in_flight.
 func (bot *TipBot) p2pApplySettlement(from *lnbits.User, t *P2PTransfer, s lnbits.PaymentSettlement) {
+	// Whoever ends the transfer tells the sender; the reconcile job need not.
+	if from.Wallet != nil {
+		defer bot.Client.OutcomeReported(*from.Wallet, t.settlementHash(), s)
+	}
 	switch s.State {
 	case lnbits.PaymentStateSettled:
 		ended := bot.p2pEnd(t, P2PCompleted, "", func(t *P2PTransfer) { t.Fee, t.Preimage = s.Fee, s.Preimage })
@@ -651,6 +655,11 @@ func (bot *TipBot) p2pCheckPayment(from *lnbits.User, t *P2PTransfer, notFoundFa
 func (bot *TipBot) p2pMarkInFlight(from *lnbits.User, t *P2PTransfer) {
 	if t.Status == P2PInFlight || p2pFinal(t.Status) {
 		return
+	}
+	// The transfer tells the sender the outcome when it ends, so the reconcile
+	// job hands the outcome to it instead of sending a notice of its own.
+	if hash := t.settlementHash(); hash != "" && from.Wallet != nil {
+		markFollowedByP2P(bot.Bunt, from.Wallet.ID, hash, t.ID)
 	}
 	t.Status = P2PInFlight
 	if bot.p2pSave(t) != nil || t.Status != P2PInFlight {

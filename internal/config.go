@@ -190,6 +190,71 @@ type LnbitsConfiguration struct {
 	// lnbits and is required on every incoming webhook. Requests without it are
 	// dropped before they are parsed. Generate one with: openssl rand -hex 32
 	WebhookSecret string `yaml:"webhook_secret"`
+	// PaymentReconcile follows outgoing payments that are still pending, see
+	// PaymentReconcileConfiguration.
+	PaymentReconcile PaymentReconcileConfiguration `yaml:"payment_reconcile"`
+}
+
+// PaymentReconcileConfiguration controls the background job that follows
+// outgoing payments lnbits still reports as pending. lnbits debits a wallet
+// when it accepts a payment and gives the sats back only when it marks the
+// payment failed, which happens when the payment is looked up. The job looks
+// each open payment up on a timer, so a payment the node gave up on comes back
+// to the user within about one interval. It never credits a wallet itself.
+type PaymentReconcileConfiguration struct {
+	// Enabled turns the job on. Unset means on: it only reads from lnbits.
+	Enabled *bool `yaml:"enabled"`
+	// IntervalSeconds is how often open payments are checked. Default 90.
+	IntervalSeconds int `yaml:"interval_seconds"`
+	// PayTimeoutSeconds bounds how long the bot waits on lnbits' answer to a
+	// pay request. Giving up the wait does not cancel the payment: lnbits and
+	// the node still decide it, and the job keeps following it. Default 86400
+	// (24h, the previous fixed value), because several commands still report
+	// a pay request that errors as failed.
+	PayTimeoutSeconds int `yaml:"pay_timeout_seconds"`
+}
+
+const (
+	defaultReconcileInterval = 90
+	minReconcileInterval     = 15
+	defaultPayTimeoutSeconds = 24 * 60 * 60
+	minPayTimeoutSeconds     = 30
+)
+
+// setPaymentReconcileDefaults fills in unset values and clamps bad ones.
+func setPaymentReconcileDefaults(c *PaymentReconcileConfiguration) {
+	if c.Enabled == nil {
+		on := true
+		c.Enabled = &on
+	}
+	if c.IntervalSeconds == 0 {
+		c.IntervalSeconds = defaultReconcileInterval
+	} else if c.IntervalSeconds < minReconcileInterval {
+		log.Warnf("lnbits.payment_reconcile.interval_seconds %d is below %d; using %d", c.IntervalSeconds, minReconcileInterval, minReconcileInterval)
+		c.IntervalSeconds = minReconcileInterval
+	}
+	if c.PayTimeoutSeconds == 0 {
+		c.PayTimeoutSeconds = defaultPayTimeoutSeconds
+	} else if c.PayTimeoutSeconds < minPayTimeoutSeconds {
+		log.Warnf("lnbits.payment_reconcile.pay_timeout_seconds %d is below %d; using %d", c.PayTimeoutSeconds, minPayTimeoutSeconds, minPayTimeoutSeconds)
+		c.PayTimeoutSeconds = minPayTimeoutSeconds
+	}
+}
+
+// PaymentReconcileEnabled reports whether the pending payment job runs.
+func PaymentReconcileEnabled() bool {
+	e := Configuration.Lnbits.PaymentReconcile.Enabled
+	return e == nil || *e
+}
+
+// PaymentReconcileInterval is how often the pending payment job runs.
+func PaymentReconcileInterval() time.Duration {
+	return time.Duration(Configuration.Lnbits.PaymentReconcile.IntervalSeconds) * time.Second
+}
+
+// PayTimeout is how long the bot waits on lnbits' answer to a pay request.
+func PayTimeout() time.Duration {
+	return time.Duration(Configuration.Lnbits.PaymentReconcile.PayTimeoutSeconds) * time.Second
 }
 
 type APIConfiguration struct {
@@ -315,6 +380,7 @@ func init() {
 		panic(fmt.Errorf("bot.trusted_proxies: %w", err))
 	}
 	normalizeLnbitsConfiguration()
+	setPaymentReconcileDefaults(&Configuration.Lnbits.PaymentReconcile)
 	// An unreadable allowlist must stop the bot rather than leave the API open.
 	// Parsed before setAPISendDefaults, which logs it.
 	Configuration.API.AllowedNets, err = netutil.ParseNetworks(Configuration.API.AllowedNetworks)
