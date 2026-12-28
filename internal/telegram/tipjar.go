@@ -38,10 +38,13 @@ type InlineTipjar struct {
 	PerUserAmount int64          `json:"inline_tipjar_peruseramount"`
 	To            *lnbits.User   `json:"inline_tipjar_to"`
 	From          []*lnbits.User `json:"inline_tipjar_from"`
-	Memo          string         `json:"inline_tipjar_memo"`
-	NTotal        int            `json:"inline_tipjar_ntotal"`
-	NGiven        int            `json:"inline_tipjar_ngiven"`
-	LanguageCode  string         `json:"languagecode"`
+	// Unconfirmed are givers whose payment's outcome was not known yet. They
+	// cannot give again, and their gift is not in GivenAmount until it is.
+	Unconfirmed  []*lnbits.User `json:"inline_tipjar_unconfirmed,omitempty"`
+	Memo         string         `json:"inline_tipjar_memo"`
+	NTotal       int            `json:"inline_tipjar_ntotal"`
+	NGiven       int            `json:"inline_tipjar_ngiven"`
+	LanguageCode string         `json:"languagecode"`
 }
 
 func (bot TipBot) mapTipjarLanguage(ctx context.Context, command string) context.Context {
@@ -272,6 +275,13 @@ func (bot *TipBot) acceptInlineTipjarHandler(ctx intercept.Context) (intercept.C
 			return ctx, errors.Create(errors.UnknownError)
 		}
 	}
+	for _, a := range inlineTipjar.Unconfirmed {
+		if a.Telegram.ID == from.Telegram.ID {
+			// their earlier gift may still arrive: never let them pay twice
+			ctx.Context = context.WithValue(ctx, "callback_response", "⏳ Your gift is still going through.")
+			return ctx, nil
+		}
+	}
 
 	defer inlineTipjar.Set(inlineTipjar, bot.Bunt)
 
@@ -289,6 +299,7 @@ func (bot *TipBot) acceptInlineTipjarHandler(ctx intercept.Context) (intercept.C
 		success, err := t.Send()
 		if stderrors.Is(err, ErrSendUnresolved) {
 			log.Warnf("[tipjar] outcome of %s not known yet: %v", t.Invoice.PaymentHash, err)
+			inlineTipjar.Unconfirmed = append(inlineTipjar.Unconfirmed, from)
 			bot.trySendMessage(from.Telegram, bot.unresolvedSendNotice(t))
 			return ctx, nil
 		}

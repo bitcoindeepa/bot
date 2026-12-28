@@ -168,6 +168,9 @@ func (t *Transaction) SendTransaction(bot *TipBot, from *lnbits.User, to *lnbits
 		if err = bot.checkSendOutcome(from, invoice.PaymentHash, err); err != nil {
 			return false, err
 		}
+		// It settled after all, and Send's caller tells the user it was sent.
+		// Drop the watch, or the payment job sends a second "delivered".
+		bot.Client.OutcomeReported(*from.Wallet, invoice.PaymentHash, lnbits.PaymentSettlement{State: lnbits.PaymentStateSettled})
 	}
 
 	// The sats moved. These reads only refresh the stored balances, so their

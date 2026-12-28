@@ -117,7 +117,8 @@ func (f *fakeLNbits) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Write([]byte(`{"paid":true,"preimage":"6f1a2b"}`))
 	default:
-		w.Write([]byte(`{"ok":true,"result":{"message_id":1,"chat":{"id":111}}}`))
+		// Telegram: a sent message (with a photo, for the shop's sendPhoto).
+		w.Write([]byte(`{"ok":true,"result":{"message_id":1,"from":{"id":1,"is_bot":true},"chat":{"id":111},"photo":[{"file_id":"p"}]}}`))
 	}
 }
 
