@@ -81,6 +81,9 @@ third_party:
 dca:
   wallet_username: ""  # when sats are received by this Telegram username, reset DCA retry counts
   api_url: "https://bitcoindeepa-dca-be-production.up.railway.app"
+  # Sent as X-Callback-Secret on reset-retry-counts. Set the same value as the
+  # DCA backend's BITCOINDEEPA_CALLBACK_SECRET. Generate with: openssl rand -hex 32
+  callback_secret: ""
 
 # API Configuration
 api:

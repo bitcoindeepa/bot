@@ -33,6 +33,10 @@ var Configuration = struct {
 type DCAConfiguration struct {
 	WalletUsername string `yaml:"wallet_username"`
 	ApiUrl         string `yaml:"api_url"`
+	// CallbackSecret is sent as X-Callback-Secret on reset-retry-counts, so
+	// the DCA backend can refuse callers that are not the bot. Same value as
+	// the backend's BITCOINDEEPA_CALLBACK_SECRET.
+	CallbackSecret string `yaml:"callback_secret"`
 }
 
 type NostrConfiguration struct {

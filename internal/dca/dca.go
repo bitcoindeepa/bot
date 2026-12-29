@@ -23,20 +23,33 @@ func NotifyDeposit(toUsername string) {
 		return
 	}
 
-	url := apiUrl + "/transaction/reset-retry-counts"
-	req, err := http.NewRequest(http.MethodPost, url, nil)
+	resetRetryCounts(apiUrl, internal.Configuration.DCA.CallbackSecret)
+}
+
+// httpClient is shared by all calls, so connections are reused.
+var httpClient = &http.Client{Timeout: 10 * time.Second}
+
+func resetRetryCounts(apiUrl, secret string) {
+	req, err := http.NewRequest(http.MethodPost, apiUrl+"/transaction/reset-retry-counts", nil)
 	if err != nil {
 		log.Errorf("[DCA] Error creating reset-retry-counts request: %s", err.Error())
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
-
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Do(req)
+	if secret != "" {
+		req.Header.Set("X-Callback-Secret", secret)
+	} else {
+		log.Warnln("[DCA] dca.callback_secret is not set; the DCA backend can't tell this call is from the bot")
+	}
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		log.Errorf("[DCA] Error calling reset-retry-counts: %s", err.Error())
 		return
 	}
 	defer resp.Body.Close()
-	log.Infof("[DCA] reset-retry-counts called for %s, status: %s", toUsername, resp.Status)
+	if resp.StatusCode >= 300 {
+		log.Errorf("[DCA] reset-retry-counts answered HTTP %d", resp.StatusCode)
+		return
+	}
+	log.Infof("[DCA] reset-retry-counts called (HTTP %d)", resp.StatusCode)
 }
