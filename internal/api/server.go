@@ -32,6 +32,10 @@ const (
 	responseWriteMargin = 10 * time.Second
 )
 
+// MaxRequestBodyBytes caps every request body the API servers accept. The
+// largest legitimate one is a signed wallet request (1 MiB).
+const MaxRequestBodyBytes = 1 << 20
+
 func NewServer(address string) *Server {
 	srv := &http.Server{
 		Addr: address,
@@ -43,7 +47,8 @@ func NewServer(address string) *Server {
 		httpServer: srv,
 	}
 	apiServer.router = mux.NewRouter()
-	apiServer.httpServer.Handler = apiServer.router
+	// No request body may exceed MaxRequestBodyBytes, whatever the handler.
+	apiServer.httpServer.Handler = http.MaxBytesHandler(apiServer.router, MaxRequestBodyBytes)
 	return apiServer
 }
 
@@ -52,6 +57,12 @@ func NewServer(address string) *Server {
 func (w *Server) ListenAndServe() {
 	go w.httpServer.ListenAndServe()
 	log.Infof("[api] Server started at %s", w.httpServer.Addr)
+}
+
+// ServeHTTP runs a request through the server's full handler chain
+// (middleware, body cap, router) without listening. For tests.
+func (w *Server) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
+	w.httpServer.Handler.ServeHTTP(rw, r)
 }
 func (w *Server) PathPrefix(path string, handler http.Handler) {
 	w.router.PathPrefix(path).Handler(handler)

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/url"
 
-	"github.com/LightningTipBot/LightningTipBot/internal/network"
 	"github.com/LightningTipBot/LightningTipBot/internal/telegram/intercept"
 
 	"github.com/LightningTipBot/LightningTipBot/internal/errors"
@@ -107,7 +106,7 @@ func (bot *TipBot) confirmLnurlAuthHandler(ctx intercept.Context) (intercept.Con
 	}
 
 	var sentsigres lnurl.LNURLResponse
-	client, err := network.GetClientForScheme(p.CallbackURL)
+	client, err := userURLClient(p.CallbackURL)
 	if err != nil {
 		return ctx, err
 	}

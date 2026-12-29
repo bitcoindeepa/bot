@@ -65,9 +65,8 @@ type BotConfiguration struct {
 	LNURLHostUrl   *url.URL            `yaml:"-"`
 	LNURLSendImage bool                `yaml:"lnurl_image"`
 	AdminAPIHost   string              `yaml:"admin_api_host"`
-	// AdminAPIToken, when set, is required as "Authorization: Bearer <token>"
-	// on every admin API request. It is mandatory if admin_api_host is not a
-	// loopback address.
+	// AdminAPIToken is required as "Authorization: Bearer <token>" on every
+	// admin API request. Without it the admin API does not start.
 	AdminAPIToken string `yaml:"admin_api_token"`
 	// AdminPprof exposes Go's /debug/pprof on the admin API. Off by default:
 	// profiles reveal memory contents, including keys.
@@ -89,14 +88,16 @@ type BotConfiguration struct {
 const DefaultAdminAPIHost = "127.0.0.1:6060"
 
 // AdminAPIAllowed decides whether the admin API may start with this address
-// and token. The admin API can ban users and dump process memory, so it only
-// runs unauthenticated on loopback.
+// and token. The admin API can ban users and dump process memory, so it needs
+// a strong token on every address: loopback alone is not enough, since
+// anything on the host that can make an HTTP request (a fetched URL, another
+// process) reaches it.
 func AdminAPIAllowed(host, token string) error {
-	if token != "" && WeakHMACSecret(token) {
-		return fmt.Errorf("bot.admin_api_token is a placeholder or shorter than 32 characters; generate one with: openssl rand -hex 32")
+	if token == "" {
+		return fmt.Errorf("bot.admin_api_token is not set; generate one with: openssl rand -hex 32")
 	}
-	if token == "" && !IsLoopbackAddress(host) {
-		return fmt.Errorf("bot.admin_api_host %q is not a loopback address; set bot.admin_api_token or bind to 127.0.0.1", host)
+	if WeakHMACSecret(token) {
+		return fmt.Errorf("bot.admin_api_token is a placeholder or shorter than 32 characters; generate one with: openssl rand -hex 32")
 	}
 	return nil
 }

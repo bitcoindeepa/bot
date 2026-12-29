@@ -9,10 +9,10 @@ bot:
   lnurl_public_host_name: "https://mylnurl.com"
   lnurl_server: "http://127.0.0.1:5454" # or http://0.0.0.0:5454 depending on your configuration
   lnurl_image: true
-  # Admin API (ban/unban, DALL-E switch, mutexes). Keep it on loopback; it will
-  # refuse to start on any other address unless admin_api_token is set.
+  # Admin API (ban/unban, DALL-E switch, mutexes). Keep it on loopback.
   admin_api_host: 127.0.0.1:6060
-  # Optional on loopback, required elsewhere. Sent as "Authorization: Bearer <token>".
+  # Required: the admin API does not start without it, even on loopback.
+  # Sent as "Authorization: Bearer <token>". State-changing routes are POST only.
   # Generate with: openssl rand -hex 32
   admin_api_token: ""
   # Expose Go's /debug/pprof on the admin API. Profiles can contain keys; leave off.

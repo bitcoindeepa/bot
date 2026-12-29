@@ -198,23 +198,27 @@ func startApiServer(bot *telegram.TipBot) {
 		log.Errorf("[admin] Admin API not started: %v", err)
 		return
 	}
-	adminService := admin.New(bot)
-	internalAdminServer := api.NewServer(adminHost)
-	internalAdminServer.Use(api.BearerTokenMiddleware(adminToken))
-	internalAdminServer.AppendRoute("/mutex", mutex.ServeHTTP)
-	internalAdminServer.AppendRoute("/mutex/unlock/{id}", mutex.UnlockHTTP)
-	internalAdminServer.AppendRoute("/admin/ban/{id}", adminService.BanUser)
-	internalAdminServer.AppendRoute("/admin/unban/{id}", adminService.UnbanUser)
-	internalAdminServer.AppendRoute("/admin/dalle/enable", adminService.EnableDalle)
-	internalAdminServer.AppendRoute("/admin/dalle/disable", adminService.DisableDalle)
+	internalAdminServer := newAdminServer(adminHost, adminToken, admin.New(bot))
 	if internal.Configuration.Bot.AdminPprof {
 		internalAdminServer.PathPrefix("/debug/pprof/", http.DefaultServeMux)
 		log.Warnf("[admin] pprof enabled at %s/debug/pprof/", adminHost)
 	}
 	internalAdminServer.ListenAndServe()
-	if adminToken == "" {
-		log.Warnf("[admin] Admin API on %s has no token; set bot.admin_api_token", adminHost)
-	}
+}
+
+// newAdminServer builds the admin API: every request needs the bearer token
+// (checked before routing), and anything that changes state is POST only, so
+// a plain GET (a link, an image tag, a fetched URL) can never trigger it.
+func newAdminServer(host, token string, adminService admin.Service) *api.Server {
+	s := api.NewServer(host)
+	s.Use(api.BearerTokenMiddleware(token))
+	s.AppendRoute("/mutex", mutex.ServeHTTP, http.MethodGet)
+	s.AppendRoute("/mutex/unlock/{id}", mutex.UnlockHTTP, http.MethodPost)
+	s.AppendRoute("/admin/ban/{id}", adminService.BanUser, http.MethodPost)
+	s.AppendRoute("/admin/unban/{id}", adminService.UnbanUser, http.MethodPost)
+	s.AppendRoute("/admin/dalle/enable", adminService.EnableDalle, http.MethodPost)
+	s.AppendRoute("/admin/dalle/disable", adminService.DisableDalle, http.MethodPost)
+	return s
 }
 
 func withRecovery(errorLogger *telegram.ErrorLogger) {

@@ -14,7 +14,7 @@ import (
 func (s Service) UnbanUser(w http.ResponseWriter, r *http.Request) {
 	user, err := s.getUserByTelegramId(r)
 	if err != nil {
-		log.Errorf("[ADMIN] could not ban user: %v", err)
+		log.Errorf("[ADMIN] could not unban user: %v", err)
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
@@ -29,6 +29,7 @@ func (s Service) UnbanUser(w http.ResponseWriter, r *http.Request) {
 	err = telegram.UpdateUserRecord(user, *s.bot)
 	if err != nil {
 		log.Errorf("[ADMIN] could not update user: %v", err)
+		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
 	log.Infof("[ADMIN] Unbanned user (%s)", user.ID)
@@ -55,6 +56,7 @@ func (s Service) BanUser(w http.ResponseWriter, r *http.Request) {
 	err = telegram.UpdateUserRecord(user, *s.bot)
 	if err != nil {
 		log.Errorf("[ADMIN] could not update user: %v", err)
+		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
 

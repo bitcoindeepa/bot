@@ -19,12 +19,16 @@ import (
 
 func LoggingMiddleware(prefix string, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		log.Tracef("[%s] %s %s", prefix, r.Method, r.URL.Path)
-		log.Tracef("[%s]\n%s", prefix, dump(r))
-		r.BasicAuth()
+		if log.IsLevelEnabled(log.TraceLevel) {
+			log.Tracef("[%s] %s %s", prefix, r.Method, r.URL.Path)
+			log.Tracef("[%s]\n%s", prefix, dump(r))
+		}
 		next.ServeHTTP(w, r)
 	}
 }
+
+// redactedHeaders never reach the logs: they carry keys or signatures.
+var redactedHeaders = []string{"Authorization", "X-Api-Key", "X-Signature", "X-Wallet-Signature", "Cookie", "Proxy-Authorization"}
 
 type AuthType struct {
 	Type    string
@@ -120,8 +124,24 @@ func parseAuth(authType AuthType, auth string) (username, password string, ok bo
 
 }
 
+// dump renders r's request line and headers for trace logs. Secrets in
+// headers are redacted and the body is left out: it can hold signed payloads,
+// and reading it here would buffer it before any size check.
 func dump(r *http.Request) string {
-	x, err := httputil.DumpRequest(r, true)
+	c := r.Clone(r.Context())
+	c.Body = nil
+	c.Header = r.Header.Clone()
+	for _, h := range redactedHeaders {
+		if c.Header.Get(h) != "" {
+			c.Header.Set(h, "[redacted]")
+		}
+	}
+	for h := range c.Header {
+		if strings.Contains(strings.ToLower(h), "signature") || strings.Contains(strings.ToLower(h), "token") {
+			c.Header.Set(h, "[redacted]")
+		}
+	}
+	x, err := httputil.DumpRequest(c, false)
 	if err != nil {
 		return ""
 	}
