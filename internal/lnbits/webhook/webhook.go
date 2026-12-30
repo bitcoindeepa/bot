@@ -151,7 +151,7 @@ func (w *Server) receive(writer http.ResponseWriter, request *http.Request) {
 		return
 	}
 
-	claimed, err := w.buntdb.ClaimOnce("webhook-processed:"+webhookEvent.PaymentHash, processedTTL)
+	claimed, err := w.buntdb.ClaimOnce(internal.WebhookProcessedKey(webhookEvent.PaymentHash), processedTTL)
 	if err != nil {
 		log.Errorf("[Webhook] Could not record payment %s: %v", webhookEvent.PaymentHash, err)
 		writer.WriteHeader(http.StatusServiceUnavailable)

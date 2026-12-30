@@ -180,6 +180,8 @@ func startApiServer(bot *telegram.TipBot) {
 		s.AppendRoute(`/api/v1/p2p/send`, p2p.Auth(p2p.Send), http.MethodPost)
 		s.AppendRoute(`/api/v1/p2p/invoice/decode`, p2p.Auth(p2p.DecodeInvoice), http.MethodPost)
 		s.AppendRoute(`/api/v1/p2p/invoice/pay`, p2p.Auth(p2p.PayInvoice), http.MethodPost)
+		s.AppendRoute(`/api/v1/p2p/invoice/create`, p2p.Auth(p2p.CreateReceiveInvoice), http.MethodPost)
+		s.AppendRoute(`/api/v1/p2p/invoice/{payment_hash:[0-9a-fA-F]{64}}`, p2p.Auth(p2p.ReceiveInvoiceStatus), http.MethodGet)
 		s.AppendRoute(`/api/v1/p2p/transfers/{id}`, p2p.Auth(p2p.Transfer), http.MethodGet)
 		s.AppendRoute(`/api/v1/p2p/collect/{id}`, p2p.Auth(p2p.MiniAppCollect), http.MethodGet)
 		if internal.Configuration.API.P2P.AppWallets {

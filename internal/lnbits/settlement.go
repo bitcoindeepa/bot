@@ -17,15 +17,31 @@ import (
 // cannot starve a settlement check into reporting a settled payment as unknown,
 // and the background reconcile job cannot starve either.
 var (
-	// RateLimiter is the analytics budget: 120 req/min.
-	RateLimiter = rate.NewLimiter(rate.Every(500*time.Millisecond), 1)
+	// RateLimiter is the analytics budget: 100 req/min.
+	RateLimiter = rate.NewLimiter(rate.Every(600*time.Millisecond), 1)
 	// settlementLimiter is the payment settlement budget: 60 req/min, with a
 	// small burst so a new payment's first checks do not queue.
 	settlementLimiter = rate.NewLimiter(rate.Every(time.Second), 3)
 	// reconcileLimiter is the pending payment job's budget: 15 req/min, no
 	// burst. It is a background job, so it waits for its slots instead.
 	reconcileLimiter = rate.NewLimiter(rate.Every(ReconcileLookupEvery), 1)
+	// invoiceStatusLimiter is the app's "was my invoice paid?" budget: 20
+	// req/min. It never waits: when it is spent the caller answers from what
+	// it already knows, so polling apps can't take lookups from the others.
+	invoiceStatusLimiter = rate.NewLimiter(rate.Every(3*time.Second), 2)
 )
+
+// ErrLookupBudgetSpent: the invoice status budget has no slot right now.
+var ErrLookupBudgetSpent = errors.New("lnbits invoice status budget spent")
+
+// InvoiceStatus looks paymentHash up in w if the invoice status budget has a
+// slot now, else returns ErrLookupBudgetSpent without calling lnbits.
+func (c Client) InvoiceStatus(w Wallet, paymentHash string) (LNbitsPayment, error) {
+	if !invoiceStatusLimiter.Allow() {
+		return LNbitsPayment{}, ErrLookupBudgetSpent
+	}
+	return c.Payment(w, paymentHash)
+}
 
 // ReconcileLookupEvery is how often the pending payment job may look a
 // payment up.
@@ -197,7 +213,7 @@ func (c Client) lookupOnce(ctx context.Context, limiter *rate.Limiter, w Wallet,
 		return PaymentSettlement{}, false, err
 	}
 	payment, err := c.Payment(w, paymentHash)
-	if isPaymentNotFound(err) {
+	if IsPaymentNotFound(err) {
 		return PaymentSettlement{}, false, nil
 	}
 	if err != nil {
@@ -206,9 +222,9 @@ func (c Client) lookupOnce(ctx context.Context, limiter *rate.Limiter, w Wallet,
 	return settlementOf(payment), true, nil
 }
 
-// isPaymentNotFound reports whether err is lnbits' own "Payment does not
-// exist." answer, not just any 404.
-func isPaymentNotFound(err error) bool {
+// IsPaymentNotFound reports whether err is lnbits' own "Payment does not
+// exist." answer, not just any 404 (Railway answers 404 while lnbits is down).
+func IsPaymentNotFound(err error) bool {
 	var lerr Error
 	return errors.As(err, &lerr) && lerr.StatusCode == http.StatusNotFound &&
 		strings.Contains(strings.ToLower(firstNonEmpty(lerr.Detail, lerr.Message)), "payment does not exist")
@@ -270,6 +286,9 @@ func classifyPayment(p LNbitsPayment) PaymentState {
 	}
 	return PaymentStateUnknown
 }
+
+// ClassifyPayment is classifyPayment for other packages.
+func ClassifyPayment(p LNbitsPayment) PaymentState { return classifyPayment(p) }
 
 // settlementFeeSats returns the routing fee in sats. lnbits reports Payment.fee
 // in millisats, and signs it negative on some versions.
