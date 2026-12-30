@@ -796,3 +796,9 @@ func setAPIP2PDefaults(c *APIP2PConfiguration) {
 		log.Infof("P2P API: the Telegram login is checked on /api/v1/init; other calls name the user with X-BDB-User")
 	}
 }
+
+// WebhookProcessedKey is the bunt key the lnbits webhook sets once it has
+// verified an incoming payment with lnbits and acted on it.
+func WebhookProcessedKey(paymentHash string) string {
+	return "webhook-processed:" + strings.ToLower(paymentHash)
+}

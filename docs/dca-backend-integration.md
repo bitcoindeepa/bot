@@ -540,6 +540,7 @@ Signed like §5.2, with `X-BDB-User: <account ID>` and an empty body. Use a rand
 
 1. **`POST /api/v1/p2p/invoice/decode`** `{ "invoice": "lnbc…" }` → `{ "amount": 21000, "amount_lkr": "…", "description": "Coffee", "payment_hash": "…", "expires_at": "…", "over_limit": false }`
 2. **`POST /api/v1/p2p/invoice/pay`** `{ "invoice": "lnbc…", "memo": "", "idempotency_key": "<uuid>" }`. It waits up to 15 s, then returns `202` `in_flight` if the payment hasn't settled; poll §6.5. The bot never pays an invoice twice.
+   Receiving: **`POST /api/v1/p2p/invoice/create`** `{ "amount": 21000, "memo": "" }` makes an invoice into the `X-BDB-User` wallet; **`GET /api/v1/p2p/invoice/{payment_hash}`** answers `pending`, `paid` or `expired`. See `docs/p2p-api.md`.
 
 ### 6.5 Transfers — `GET /api/v1/p2p/transfers/{id}`
 
