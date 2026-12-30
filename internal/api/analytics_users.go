@@ -25,7 +25,7 @@ const (
 // userProfileColumns are the only users-table columns the analytics user
 // endpoints read: never a wallet key.
 const userProfileColumns = "id, telegram_id, telegram_first_name, telegram_last_name, telegram_username, " +
-	"telegram_language_code, created_at, banned, wallet_id"
+	"telegram_language_code, account_id, created_at, banned, wallet_id"
 
 // userProfileRow is one users-table row as the analytics endpoints read it.
 type userProfileRow struct {
@@ -35,7 +35,7 @@ type userProfileRow struct {
 	TelegramLastName     string
 	TelegramUsername     string
 	TelegramLanguageCode string
-	AccountID            string `gorm:"-"` // not on this branch: always ""
+	AccountID            string
 	CreatedAt            time.Time
 	Banned               bool
 	WalletID             string
@@ -82,7 +82,7 @@ type UserListResponse struct {
 // ListAnalyticsUsers lists users, newest first.
 // Endpoint: GET /api/v1/analytics/users
 // Query Parameters:
-//   - search: a Telegram ID, or text matched against the
+//   - search: a Telegram ID, an account ID, or text matched against the
 //     username and first/last name (a leading @ is ignored)
 //   - banned: "true" or "false" to filter on it
 //   - limit (default 50, max 100), offset (max 100000)
@@ -124,8 +124,11 @@ func (s Service) ListAnalyticsUsers(w http.ResponseWriter, r *http.Request) {
 	writeAnalyticsJSON(w, resp)
 }
 
-// whereUserMatches filters on an exact Telegram ID, or on name text.
+// whereUserMatches filters on an exact ID, or on name text.
 func whereUserMatches(db *gorm.DB, search string) *gorm.DB {
+	if id, ok := telegram.ParseAccountID(search); ok {
+		return db.Where("account_id = ?", id)
+	}
 	if n, err := strconv.ParseInt(search, 10, 64); err == nil && n > 0 {
 		return db.Where("telegram_id = ?", n)
 	}
@@ -167,7 +170,7 @@ type UserTransferSummary struct {
 
 // GetAnalyticsUser returns one user's profile, balance and transfer totals.
 // Endpoint: GET /api/v1/analytics/users/{ref}
-//   - ref: Telegram ID
+//   - ref: Telegram ID or account ID
 //   - with_balance: "false" skips the LNbits balance read
 //
 // The balance is read with the wallet's invoice (read-only) key, through
@@ -176,7 +179,7 @@ func (s Service) GetAnalyticsUser(w http.ResponseWriter, r *http.Request) {
 	row, err := findProfileRow(s.Bot.DB.Users, mux.Vars(r)["ref"])
 	switch {
 	case errors.Is(err, errBadUserRef):
-		RespondError(w, "ref must be a Telegram ID")
+		RespondError(w, "ref must be a Telegram ID or an account ID")
 		return
 	case errors.Is(err, gorm.ErrRecordNotFound):
 		w.Header().Set("Content-Type", "application/json")
@@ -201,10 +204,12 @@ func (s Service) GetAnalyticsUser(w http.ResponseWriter, r *http.Request) {
 
 var errBadUserRef = errors.New("bad user ref")
 
-// findProfileRow finds exactly one user by Telegram ID.
+// findProfileRow finds exactly one user by Telegram ID or account ID.
 func findProfileRow(db *gorm.DB, ref string) (userProfileRow, error) {
 	q := db.Model(&lnbits.User{}).Select(userProfileColumns)
-	if n, err := strconv.ParseInt(strings.TrimSpace(ref), 10, 64); err == nil && n > 0 {
+	if id, ok := telegram.ParseAccountID(ref); ok {
+		q = q.Where("account_id = ?", id)
+	} else if n, err := strconv.ParseInt(strings.TrimSpace(ref), 10, 64); err == nil && n > 0 {
 		q = q.Where("telegram_id = ?", n)
 	} else {
 		return userProfileRow{}, errBadUserRef
@@ -223,12 +228,16 @@ func findProfileRow(db *gorm.DB, ref string) (userProfileRow, error) {
 	}
 }
 
-// userTransferSummary matches the user's transfers by Telegram ID.
+// userTransferSummary matches the user the way RefKey does: by Telegram ID
+// when there is one, otherwise by account ID.
 func userTransferSummary(db *gorm.DB, row userProfileRow) (UserTransferSummary, error) {
 	var sum UserTransferSummary
 	fromCol, toCol, ref := "from_id", "to_id", interface{}(row.TelegramID)
 	if row.TelegramID <= 0 {
-		return sum, nil
+		if row.AccountID == "" {
+			return sum, nil
+		}
+		fromCol, toCol, ref = "from_account", "to_account", row.AccountID
 	}
 	type agg struct {
 		N   int64
@@ -283,7 +292,7 @@ func (s Service) readOnlyBalance(ctx context.Context, row userProfileRow) *UserB
 	}
 	info, err := s.Bot.Client.Info(lnbits.Wallet{ID: keys[0].WalletID, Inkey: keys[0].WalletInkey})
 	if err != nil {
-		log.Warnf("[Analytics] balance read failed for %d: %v", row.TelegramID, err)
+		log.Warnf("[Analytics] balance read failed for %s: %v", telegram.RefKey(row.TelegramID, row.AccountID), err)
 		out.Error = "LNbits balance unavailable"
 		return out
 	}

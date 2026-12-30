@@ -14,5 +14,5 @@ analytics_requirements.txt
 ANALYTICS_API.md
 ANALYTICS_QUICKSTART.md
 
-# Stack dumps written by debugStack during tests
+# Stack dumps from debugStack() (UpdateUserRecord with an empty AnonID)
 trace_*.txt

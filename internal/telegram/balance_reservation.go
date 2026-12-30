@@ -25,27 +25,27 @@ type senderReservations struct {
 
 var (
 	reservationsMu sync.Mutex
-	reservations   = map[int64]*senderReservations{}
+	reservations   = map[string]*senderReservations{} // by UserKey
 )
 
-func reservationsFor(telegramID int64) *senderReservations {
+func reservationsFor(key string) *senderReservations {
 	reservationsMu.Lock()
 	defer reservationsMu.Unlock()
-	state, ok := reservations[telegramID]
+	state, ok := reservations[key]
 	if !ok {
 		state = &senderReservations{}
-		reservations[telegramID] = state
+		reservations[key] = state
 	}
 	return state
 }
 
-// ReservedBalance returns the sats that telegramID's in-flight payments hold
-// right now (reserved, not yet accepted by lnbits). It is 0 for a user with no
+// ReservedBalance returns the sats that user's in-flight payments hold right
+// now (reserved, not yet accepted by lnbits). It is 0 for a user with no
 // payment in flight, and doesn't create any state for a user it hasn't seen.
 // It waits for a balance check of that user that is in progress.
-func ReservedBalance(telegramID int64) int64 {
+func ReservedBalance(user *lnbits.User) int64 {
 	reservationsMu.Lock()
-	state, ok := reservations[telegramID]
+	state, ok := reservations[UserKey(user)]
 	reservationsMu.Unlock()
 	if !ok {
 		return 0
@@ -80,7 +80,7 @@ func (r *BalanceReservation) Release() {
 // balance could not be read. Release the reservation as soon as lnbits has
 // accepted or rejected the payment.
 func (bot *TipBot) ReserveBalance(user *lnbits.User, need int64) (*BalanceReservation, int64, error) {
-	return reservationsFor(user.Telegram.ID).reserve(need, func() (int64, error) {
+	return reservationsFor(UserKey(user)).reserve(need, func() (int64, error) {
 		return bot.GetUserAvailableBalance(user)
 	})
 }

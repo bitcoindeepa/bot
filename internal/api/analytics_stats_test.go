@@ -43,10 +43,11 @@ func statsDBs(t *testing.T) *telegram.Databases {
 func TestAnalyticsStats(t *testing.T) {
 	db := statsDBs(t)
 	day := func(d, h int) time.Time { return time.Date(2026, 11, d, h, 0, 0, 0, time.UTC).In(time.Local) }
+	appAcct := "0b5c3a9e-1111-4222-8333-444455556666"
 	for _, u := range []*lnbits.User{
 		{Name: "alice", ID: "lnb-a", Telegram: &tb.User{ID: 111, Username: "alice"}, Wallet: &lnbits.Wallet{ID: "w-a", Adminkey: "SECRET-ADMIN-A", Inkey: "SECRET-IN-A"}, CreatedAt: day(1, 10)},
 		{Name: "bob", ID: "lnb-b", Telegram: &tb.User{ID: 222, Username: "bob"}, Wallet: &lnbits.Wallet{ID: "w-b", Adminkey: "SECRET-ADMIN-B"}, CreatedAt: day(2, 23), Banned: true},
-		{Name: "dave", ID: "lnb-c", Telegram: &tb.User{ID: 444, Username: "dave"}, Wallet: &lnbits.Wallet{ID: "w-c", Adminkey: "SECRET-ADMIN-C"}, CreatedAt: day(2, 1)},
+		{Name: "app", ID: "lnb-c", Telegram: &tb.User{}, AccountID: appAcct, Wallet: &lnbits.Wallet{ID: "w-c", Adminkey: "SECRET-ADMIN-C"}, CreatedAt: day(2, 1)},
 		{Name: "carol", ID: "lnb-d", Telegram: &tb.User{ID: 333}, CreatedAt: day(20, 1)}, // no wallet yet, outside range
 	} {
 		if err := db.Users.Create(u).Error; err != nil {
@@ -56,8 +57,8 @@ func TestAnalyticsStats(t *testing.T) {
 	for _, tx := range []telegram.Transaction{
 		{Time: day(1, 12), FromId: 111, ToId: 222, Type: "send", Amount: 100, Success: true},
 		{Time: day(1, 13), FromId: 111, ToId: 222, Type: "send", Amount: 50, Success: false},
-		{Time: day(2, 9), FromId: 222, ToId: 444, Type: "tip", Amount: 30, Success: true},
-		{Time: day(3, 9), FromId: 444, ToId: 111, Type: "send", Amount: 7, Success: true},
+		{Time: day(2, 9), FromId: 222, ToAccount: appAcct, Type: "tip", Amount: 30, Success: true},
+		{Time: day(3, 9), FromAccount: appAcct, ToId: 111, Type: "send", Amount: 7, Success: true},
 		{Time: day(5, 0), FromId: 111, ToId: 222, Type: "send", Amount: 999, Success: true}, // after the range
 	} {
 		if err := db.Transactions.Create(&tx).Error; err != nil {
@@ -74,7 +75,7 @@ func TestAnalyticsStats(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if got.Users != (UserStats{Total: 4, WithWallet: 3, Telegram: 4, AppWallets: 0, Banned: 1, NewInRange: 3}) {
+	if got.Users != (UserStats{Total: 4, WithWallet: 3, Telegram: 3, AppWallets: 1, Banned: 1, NewInRange: 3}) {
 		t.Errorf("users: %+v", got.Users)
 	}
 	tr := got.Transfers
@@ -108,7 +109,7 @@ func TestAnalyticsStats(t *testing.T) {
 		t.Fatalf("status %d: %s", rec.Code, rec.Body)
 	}
 	body := rec.Body.String()
-	for _, secret := range []string{"SECRET", "alice", "bob", "dave", "w-a", "lnb-"} {
+	for _, secret := range []string{"SECRET", "alice", "bob", "w-a", "lnb-"} {
 		if strings.Contains(body, secret) {
 			t.Errorf("response contains %q: %s", secret, body)
 		}

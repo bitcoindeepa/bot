@@ -120,6 +120,9 @@ func (bot TipBot) createWallet(user *lnbits.User) error {
 		log.Errorln(errormsg)
 		return err
 	}
+	if len(wallet) == 0 {
+		return fmt.Errorf("LNbits user %s has no wallet", u.ID)
+	}
 	user.Wallet = &wallet[0]
 
 	user.AnonID = fmt.Sprint(str.Int32Hash(user.ID))

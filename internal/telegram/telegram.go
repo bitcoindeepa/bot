@@ -35,6 +35,9 @@ func (bot TipBot) tryForwardMessage(to tb.Recipient, what tb.Editable, options .
 	return
 }
 func (bot TipBot) trySendMessage(to tb.Recipient, what interface{}, options ...interface{}) (msg *tb.Message) {
+	if noRecipient(to) {
+		return
+	}
 	rate.CheckLimit(to)
 	// ChatId is used for the keyboard
 	chatId, err := bot.getChatIdFromRecipient(to)
@@ -51,6 +54,9 @@ func (bot TipBot) trySendMessage(to tb.Recipient, what interface{}, options ...i
 }
 
 func (bot TipBot) trySendMessageEditable(to tb.Recipient, what interface{}, options ...interface{}) (msg *tb.Message) {
+	if noRecipient(to) {
+		return
+	}
 	rate.CheckLimit(to)
 	msg, err := bot.Telegram.Send(to, what, options...)
 	if err != nil {
@@ -181,4 +187,14 @@ func (bot *TipBot) isAdminAndCanInviteUsers(chat *tb.Chat, me *tb.User) bool {
 		}
 	}
 	return false
+}
+
+// noRecipient reports a message to nobody: a nil recipient, or the Telegram
+// user of a wallet made in the app, which has none. Such messages are skipped.
+func noRecipient(to tb.Recipient) bool {
+	if to == nil {
+		return true
+	}
+	u, ok := to.(*tb.User)
+	return ok && (u == nil || u.ID == 0)
 }

@@ -107,27 +107,31 @@ func (db *DB) GetOrSet(key, value string, ttl time.Duration) (stored string, cre
 // callers cannot together exceed the limit. A negative amount gives sats back.
 func (db *DB) AddWithinLimit(key string, amount, limit int64, ttl time.Duration) (ok bool, total int64, err error) {
 	err = db.Update(func(tx *buntdb.Tx) error {
-		var current int64
-		if v, err := tx.Get(key); err == nil {
-			current, _ = strconv.ParseInt(v, 10, 64)
-		} else if err != buntdb.ErrNotFound {
-			return err
-		}
-		next := current + amount
-		if next < 0 {
-			next = 0
-		}
-		if amount > 0 && next > limit {
-			total = current
-			return nil
-		}
-		if _, _, err := tx.Set(key, strconv.FormatInt(next, 10), &buntdb.SetOptions{Expires: true, TTL: ttl}); err != nil {
-			return err
-		}
-		ok, total = true, next
-		return nil
+		ok, total, err = AddWithinLimitTx(tx, key, amount, limit, ttl)
+		return err
 	})
 	return ok, total, err
+}
+
+// AddWithinLimitTx is AddWithinLimit inside the caller's transaction.
+func AddWithinLimitTx(tx *buntdb.Tx, key string, amount, limit int64, ttl time.Duration) (ok bool, total int64, err error) {
+	var current int64
+	if v, err := tx.Get(key); err == nil {
+		current, _ = strconv.ParseInt(v, 10, 64)
+	} else if err != buntdb.ErrNotFound {
+		return false, 0, err
+	}
+	next := current + amount
+	if next < 0 {
+		next = 0
+	}
+	if amount > 0 && next > limit {
+		return false, current, nil
+	}
+	if _, _, err := tx.Set(key, strconv.FormatInt(next, 10), &buntdb.SetOptions{Expires: true, TTL: ttl}); err != nil {
+		return false, 0, err
+	}
+	return true, next, nil
 }
 
 // CounterValue reads a counter written by AddWithinLimit; a missing key is 0.

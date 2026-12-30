@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -78,20 +77,14 @@ type DailyStats struct {
 
 // statsTxRow is the part of a transaction row the stats read.
 type statsTxRow struct {
-	Time    time.Time
-	FromId  int64
-	ToId    int64
-	Type    string
-	Amount  int64
-	Success bool
-}
-
-// userRef names a transfer party by Telegram ID; "" for none.
-func userRef(telegramID int64) string {
-	if telegramID <= 0 {
-		return ""
-	}
-	return strconv.FormatInt(telegramID, 10)
+	Time        time.Time
+	FromId      int64
+	FromAccount string
+	ToId        int64
+	ToAccount   string
+	Type        string
+	Amount      int64
+	Success     bool
 }
 
 // GetAnalyticsStats returns platform totals for a date range.
@@ -221,7 +214,7 @@ func computeStats(db *telegram.Databases, start, end time.Time) (*StatsResponse,
 
 	// Internal transfers
 	txRows, err := db.Transactions.Model(&telegram.Transaction{}).
-		Select("time, from_id, to_id, type, amount, success").
+		Select("time, from_id, from_account, to_id, to_account, type, amount, success").
 		Where("time >= ? AND time < ?", qStart, qEnd).Rows()
 	if err != nil {
 		return nil, err
@@ -253,8 +246,8 @@ func computeStats(db *telegram.Databases, start, end time.Time) (*StatsResponse,
 		ts.VolumeSats += tx.Amount
 		resp.Transfers.Successful++
 		resp.Transfers.VolumeSats += tx.Amount
-		from := userRef(tx.FromId)
-		to := userRef(tx.ToId)
+		from := telegram.RefKey(tx.FromId, tx.FromAccount)
+		to := telegram.RefKey(tx.ToId, tx.ToAccount)
 		for _, k := range []string{from, to} {
 			if k == "" {
 				continue

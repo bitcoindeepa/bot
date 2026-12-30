@@ -142,7 +142,7 @@ func (w *Server) receive(writer http.ResponseWriter, request *http.Request) {
 	amountMsat, err := w.c.VerifyIncomingPaymentWithRetry(*user.Wallet, webhookEvent.PaymentHash, verifyBudget)
 	if err != nil {
 		if errors.Is(err, lnbits.ErrPaymentNotVerified) {
-			log.Warnf("[Webhook] Rejected unverified payment %s for user %d from %s: %v", webhookEvent.PaymentHash, user.Telegram.ID, request.RemoteAddr, err)
+			log.Warnf("[Webhook] Rejected unverified payment %s for user %s from %s: %v", webhookEvent.PaymentHash, telegram.UserKey(user), request.RemoteAddr, err)
 			writer.WriteHeader(http.StatusForbidden)
 			return
 		}
@@ -162,9 +162,9 @@ func (w *Server) receive(writer http.ResponseWriter, request *http.Request) {
 		writer.WriteHeader(200)
 		return
 	}
-	log.Infoln(fmt.Sprintf("[⚡️ WebHook] User %s (%d) received invoice of %d sat.", telegram.GetUserStr(user.Telegram), user.Telegram.ID, amountMsat/1000))
+	log.Infoln(fmt.Sprintf("[⚡️ WebHook] User %s (%s) received invoice of %d sat.", telegram.UserLabel(user), telegram.UserKey(user), amountMsat/1000))
 
-	go dca.NotifyDeposit(telegram.GetUserStr(user.Telegram))
+	go dca.NotifyDeposit(telegram.UserLabel(user))
 
 	writer.WriteHeader(200)
 
@@ -186,6 +186,9 @@ func (w *Server) receive(writer http.ResponseWriter, request *http.Request) {
 	}
 
 	// fallback: send a message to the user if there is no callback for this invoice
+	if !telegram.HasTelegram(user) {
+		return // a wallet made in the app: nobody to message
+	}
 	_, err = w.bot.Send(user.Telegram, fmt.Sprintf(i18n.Translate(user.Telegram.LanguageCode, "invoiceReceivedMessage"), utils.FormatSats(amountMsat/1000)))
 	if err != nil {
 		log.Errorln(err)

@@ -29,7 +29,7 @@ func TestAdminAPIAllowed(t *testing.T) {
 		name, host, token string
 		ok                bool
 	}{
-		{"loopback without token", "127.0.0.1:6060", "", true},
+		{"loopback without token", "127.0.0.1:6060", "", false},
 		{"loopback with token", "127.0.0.1:6060", strong, true},
 		{"public address with token", "0.0.0.0:6060", strong, true},
 		{"public address without token", "0.0.0.0:6060", "", false},

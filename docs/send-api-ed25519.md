@@ -153,9 +153,9 @@ api:
 
 `GET /api/v1/analytics/stats?start_date=YYYY-MM-DD&end_date=YYYY-MM-DD` returns totals only, from the bot database: user counts (all-time, plus new in the range), the in-bot transfers in the range (count, successful volume, active users, per type) and a per-day series. A bare `end_date` includes that whole day; the default range is the last 30 days and the most is 400. Lightning deposits and withdrawals are not in it (they are in LNbits, per wallet). It reads no wallet keys and calls nothing.
 
-`GET /api/v1/analytics/users?search=&banned=&limit=&offset=` lists users newest first (limit at most 100): Telegram ID, username, first and last name, language, created time, banned, has a wallet. `search` is a Telegram ID, or text matched against the username and names. (`account_id` and `app_wallet` are in the response for the same shape as on dev; here they are always empty / false.)
+`GET /api/v1/analytics/users?search=&banned=&limit=&offset=` lists users newest first (limit at most 100): Telegram ID, account ID, username, first and last name, language, created time, banned, app wallet, has a wallet. `search` is a Telegram ID, an account ID, or text matched against the username and names.
 
-`GET /api/v1/analytics/users/{ref}` (`ref`: Telegram ID) returns that profile, the user's successful in-bot transfer totals (sent, received, first and latest activity) and the balance: the wallet balance from LNbits, read with the wallet's invoice key, plus the savings pots. `with_balance=false` skips LNbits. Nothing is written, and no wallet key is ever in a response.
+`GET /api/v1/analytics/users/{ref}` (`ref`: Telegram ID or account ID) returns that profile, the user's successful in-bot transfer totals (sent, received, first and latest activity) and the balance: the wallet balance from LNbits, read with the wallet's invoice key, plus the savings pots. `with_balance=false` skips LNbits. Nothing is written, and no wallet key is ever in a response.
 
 A key with no valid `ed25519_public_key`, or one that still has `hmac_secret`, disables the analytics API at startup, and the error is logged.
 

@@ -74,6 +74,9 @@ func (el *ErrorLogger) LogError(err error, context string, userInfo ...interface
 	for _, info := range userInfo {
 		switch v := info.(type) {
 		case *tb.User:
+			if v == nil { // a wallet made in the app has no Telegram user
+				continue
+			}
 			if v.Username != "" {
 				userStr = "<span class=\"tg-spoiler\">@" + htmlEscape(v.Username) + "</span>"
 			} else {

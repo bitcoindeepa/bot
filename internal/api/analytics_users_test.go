@@ -16,9 +16,9 @@ import (
 	tb "gopkg.in/lightningtipbot/telebot.v3"
 )
 
-const testUUID = "0b5c3a9e-1111-4222-8333-444455556666"
+const testAppAccount = "0b5c3a9e-1111-4222-8333-444455556666"
 
-// usersService has alice (111, two pots), bob (222, banned), dave (444)
+// usersService has alice (111, two pots), bob (222, banned), an app wallet
 // and carol (333, no wallet), and an LNbits that only answers alice's invoice
 // key on its wallet info call.
 func usersService(t *testing.T) (Service, *int32) {
@@ -29,10 +29,10 @@ func usersService(t *testing.T) (Service, *int32) {
 	}
 	at := func(d int) time.Time { return time.Date(2026, 11, d, 8, 0, 0, 0, time.UTC) }
 	for _, u := range []*lnbits.User{
-		{Name: "alice", ID: "lnb-a", Telegram: &tb.User{ID: 111, Username: "alice", FirstName: "Alice", LanguageCode: "si"},
+		{Name: "alice", ID: "lnb-a", Telegram: &tb.User{ID: 111, Username: "alice", FirstName: "Alice", LanguageCode: "si"}, AccountID: telegram.TelegramAccountID(111),
 			Wallet: &lnbits.Wallet{ID: "w-a", Adminkey: "SECRET-ADMIN-A", Inkey: "inkey-a"}, CreatedAt: at(1)},
 		{Name: "bob", ID: "lnb-b", Telegram: &tb.User{ID: 222, Username: "bob_100%"}, Wallet: &lnbits.Wallet{ID: "w-b", Adminkey: "SECRET-ADMIN-B", Inkey: "inkey-b"}, CreatedAt: at(2), Banned: true},
-		{Name: "dave", ID: "lnb-c", Telegram: &tb.User{ID: 444, Username: "dave"}, Wallet: &lnbits.Wallet{ID: "w-c", Adminkey: "SECRET-ADMIN-C", Inkey: "inkey-c"}, CreatedAt: at(3)},
+		{Name: "app", ID: "lnb-c", Telegram: &tb.User{}, AccountID: testAppAccount, Wallet: &lnbits.Wallet{ID: "w-c", Adminkey: "SECRET-ADMIN-C", Inkey: "inkey-c"}, CreatedAt: at(3)},
 		{Name: "carol", ID: "lnb-d", Telegram: &tb.User{ID: 333, FirstName: "Carol Alison"}, CreatedAt: at(4)},
 	} {
 		if err := db.Users.Create(u).Error; err != nil {
@@ -48,7 +48,7 @@ func usersService(t *testing.T) (Service, *int32) {
 		{Time: at(5), FromId: 111, ToId: 222, Type: "send", Amount: 100, Success: true},
 		{Time: at(6), FromId: 222, ToId: 111, Type: "tip", Amount: 40, Success: true},
 		{Time: at(7), FromId: 111, ToId: 222, Type: "send", Amount: 9999, Success: false},
-		{Time: at(8), FromId: 444, ToId: 111, Type: "send", Amount: 5, Success: true},
+		{Time: at(8), FromAccount: testAppAccount, ToId: 111, Type: "send", Amount: 5, Success: true},
 	} {
 		if err := db.Transactions.Create(&tx).Error; err != nil {
 			t.Fatal(err)
@@ -118,9 +118,9 @@ func TestAnalyticsUserList(t *testing.T) {
 	if all.Total != 4 || len(all.Users) != 4 || all.Users[0].FirstName != "Carol Alison" {
 		t.Fatalf("all: %+v", all)
 	}
-	dave := all.Users[1]
-	if dave.AppWallet || dave.AccountID != "" || dave.TelegramID != 444 || !dave.HasWallet {
-		t.Errorf("dave: %+v", dave)
+	app := all.Users[1]
+	if !app.AppWallet || app.AccountID != testAppAccount || app.TelegramID != 0 || !app.HasWallet {
+		t.Errorf("app wallet: %+v", app)
 	}
 	if all.Users[0].HasWallet {
 		t.Errorf("carol has no wallet: %+v", all.Users[0])
@@ -132,8 +132,8 @@ func TestAnalyticsUserList(t *testing.T) {
 	if r := list("search=111"); r.Total != 1 || r.Users[0].Language != "si" {
 		t.Errorf("by Telegram ID: %+v", r)
 	}
-	if r := list("search=" + testUUID); r.Total != 0 {
-		t.Errorf("a UUID matches no name: %+v", r)
+	if r := list("search=" + strings.ToUpper(testAppAccount)); r.Total != 1 || !r.Users[0].AppWallet {
+		t.Errorf("by account ID: %+v", r)
 	}
 	if got := names(list("search=" + url.QueryEscape("100%"))); got != "bob_100%/" {
 		t.Errorf("%% is literal: %s", got)
@@ -168,7 +168,7 @@ func TestAnalyticsUserDetail(t *testing.T) {
 	}
 
 	code, alice := detail("111", "")
-	if code != http.StatusOK || alice.User.Username != "alice" || alice.User.AccountID != "" {
+	if code != http.StatusOK || alice.User.Username != "alice" || alice.User.AccountID != telegram.TelegramAccountID(111) {
 		t.Fatalf("alice: %d %+v", code, alice)
 	}
 	if alice.Balance == nil || *alice.Balance != (UserBalanceSummary{WalletSats: 1234, PotSats: 500, Pots: 2}) {
@@ -180,10 +180,10 @@ func TestAnalyticsUserDetail(t *testing.T) {
 		t.Errorf("alice transfers: %+v", alice.Transfers)
 	}
 
-	// with_balance=false makes no LNbits call
+	// By account ID; with_balance=false makes no LNbits call
 	before := atomic.LoadInt32(calls)
-	code, app := detail("444", "?with_balance=false")
-	if code != http.StatusOK || app.User.AppWallet || app.Balance != nil ||
+	code, app := detail(testAppAccount, "?with_balance=false")
+	if code != http.StatusOK || !app.User.AppWallet || app.Balance != nil ||
 		app.Transfers != (UserTransferSummary{SentCount: 1, SentSats: 5, FirstActivity: "2026-11-08T08:00:00Z", LatestActivity: "2026-11-08T08:00:00Z"}) {
 		t.Errorf("app: %d %+v", code, app)
 	}
@@ -204,7 +204,7 @@ func TestAnalyticsUserDetail(t *testing.T) {
 	if code, _ := detail("999", ""); code != http.StatusNotFound {
 		t.Errorf("unknown user: %d", code)
 	}
-	for _, bad := range []string{"alice", "-5", "0", "1 OR 1=1", testUUID} {
+	for _, bad := range []string{"alice", "-5", "0", "1 OR 1=1"} {
 		if code, _ := detail(bad, ""); code == http.StatusOK || code == http.StatusInternalServerError {
 			t.Errorf("ref %q: %d", bad, code)
 		}

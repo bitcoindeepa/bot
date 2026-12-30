@@ -16,7 +16,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 )
 
 // Much of this is from github.com/fiatjaf/makeinvoice
@@ -30,7 +29,7 @@ type LNDParams struct {
 }
 
 func (l LNDParams) getCert() []byte { return l.Cert }
-func (l LNDParams) isLocal() bool   { return strings.HasPrefix(l.Host, "https://127.0.0.1") }
+func (l LNDParams) getHost() string { return l.Host }
 func (l LNDParams) isTor() bool     { return strings.Index(l.Host, ".onion") != -1 }
 
 type LNBitsParams struct {
@@ -41,12 +40,12 @@ type LNBitsParams struct {
 
 func (l LNBitsParams) getCert() []byte { return []byte(l.Cert) }
 func (l LNBitsParams) isTor() bool     { return strings.Index(l.Host, ".onion") != -1 }
-func (l LNBitsParams) isLocal() bool   { return strings.HasPrefix(l.Host, "https://127.0.0.1") }
+func (l LNBitsParams) getHost() string { return l.Host }
 
 type BackendParams interface {
 	getCert() []byte
 	isTor() bool
-	isLocal() bool
+	getHost() string
 }
 
 type Params struct {
@@ -65,32 +64,39 @@ type CheckInvoiceParams struct {
 	Status  string
 }
 
-func SetupHttpClient(useProxy bool, cert []byte) (*http.Client, error) {
-	var client *http.Client
-	if !useProxy {
-		client = &http.Client{
-			Timeout: 10 * time.Second,
-		}
-	} else {
-		var err error
-		client, err = network.GetClient(network.ClientTypeTor)
-		if err != nil {
-			return nil, err
-		}
+// SetupHttpClient returns the client for calling a user's own node. The host
+// is user-supplied, so it must be https (or a .onion) on a public address:
+// the bot must not become a way into its own network. Requests go through Tor
+// when tor_proxy is set (always for .onion). TLS is verified against the
+// certificate the user gave, else the system roots; verification is skipped
+// only for .onion hosts without a certificate, where Tor already
+// authenticates the host.
+func SetupHttpClient(backend BackendParams) (*http.Client, error) {
+	u, err := url.Parse(backend.getHost())
+	if err != nil {
+		return nil, fmt.Errorf("invalid host: %w", err)
+	}
+	tlsConf, err := tlsConfigFor(backend)
+	if err != nil {
+		return nil, err
+	}
+	return network.GetUserURLClient(u, tlsConf, network.TorConfigured())
+}
 
-	}
-	// use a cert or skip TLS verification?
-	if len(cert) > 0 {
+// tlsConfigFor pins the certificate the user gave, else verifies against the
+// system roots. Only a .onion host without a certificate skips verification.
+func tlsConfigFor(backend BackendParams) (*tls.Config, error) {
+	tlsConf := &tls.Config{MinVersion: tls.VersionTLS12}
+	if cert := backend.getCert(); len(cert) > 0 {
 		caCertPool := x509.NewCertPool()
-		ok := caCertPool.AppendCertsFromPEM(cert)
-		if !ok {
-			return client, fmt.Errorf("invalid root certificate")
+		if !caCertPool.AppendCertsFromPEM(cert) {
+			return nil, fmt.Errorf("invalid root certificate")
 		}
-		client.Transport.(*http.Transport).TLSClientConfig = &tls.Config{RootCAs: caCertPool}
-	} else {
-		client.Transport.(*http.Transport).TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+		tlsConf.RootCAs = caCertPool
+	} else if backend.isTor() {
+		tlsConf.InsecureSkipVerify = true
 	}
-	return client, nil
+	return tlsConf, nil
 }
 
 func MakeInvoice(params Params) (CheckInvoiceParams, error) {
@@ -103,7 +109,7 @@ func MakeInvoice(params Params) (CheckInvoiceParams, error) {
 	}
 
 	var err error
-	Client, err := SetupHttpClient(!params.Backend.isLocal(), params.Backend.getCert())
+	Client, err := SetupHttpClient(params.Backend)
 	if err != nil {
 		log.Error(err)
 		return CheckInvoiceParams{}, err
@@ -239,7 +245,7 @@ func CheckInvoice(params CheckInvoiceParams) (CheckInvoiceParams, error) {
 	}
 
 	var err error
-	Client, err := SetupHttpClient(!params.Backend.isLocal(), params.Backend.getCert())
+	Client, err := SetupHttpClient(params.Backend)
 	if err != nil {
 		log.Error(err)
 		return CheckInvoiceParams{}, err
