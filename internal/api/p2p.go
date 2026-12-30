@@ -130,7 +130,9 @@ type P2PService struct {
 	Bot      *telegram.TipBot
 	payRate  *rateLimiter // send + invoice pay
 	readRate *rateLimiter // resolve + decode
-	pollRate *rateLimiter // transfer status
+	pollRate *rateLimiter // transfer and invoice status
+	// receiveRate limits invoices made for a wallet (POST /invoice/create).
+	receiveRate *rateLimiter
 	// newWallets limits wallets created through /api/v1/init, for all users together.
 	newWallets *rateLimiter
 	// newAppWallets limits wallets created through POST /api/v1/wallet, for
@@ -146,14 +148,18 @@ type P2PService struct {
 // p2pPollsPerMinute caps GET /transfers/{id} per sender: one poll every 2 s.
 const p2pPollsPerMinute = 30
 
+// p2pInvoicesPerMinute caps invoices made per wallet (POST /invoice/create).
+const p2pInvoicesPerMinute = 10
+
 func NewP2PService(bot *telegram.TipBot) *P2PService {
 	cfg := internal.Configuration.API.P2P
 	return &P2PService{
-		Bot:        bot,
-		payRate:    newRateLimiter(cfg.RateLimitPerMinute, time.Minute),
-		readRate:   newRateLimiter(cfg.RateLimitPerMinute*3, time.Minute),
-		pollRate:   newRateLimiter(p2pPollsPerMinute, time.Minute),
-		newWallets: newRateLimiter(p2pNewWalletsPerMinute, time.Minute),
+		Bot:         bot,
+		payRate:     newRateLimiter(cfg.RateLimitPerMinute, time.Minute),
+		readRate:    newRateLimiter(cfg.RateLimitPerMinute*3, time.Minute),
+		pollRate:    newRateLimiter(p2pPollsPerMinute, time.Minute),
+		receiveRate: newRateLimiter(p2pInvoicesPerMinute, time.Minute),
+		newWallets:  newRateLimiter(p2pNewWalletsPerMinute, time.Minute),
 
 		newAppWallets: newRateLimiter(p2pNewWalletsPerMinute, time.Minute),
 		creating:      newKeyedLock(),

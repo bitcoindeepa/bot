@@ -253,6 +253,35 @@ While that transfer is `processing` or `in_flight`, don't start the same
 invoice with a new key: it is refused with "This invoice is already being
 paid." After it ends `failed`, a new key can pay the invoice. The bot never pays an invoice twice.
 
+### `POST /invoice/create`
+An invoice that pays **into** the `X-BDB-User` wallet (any wallet, including
+one without Telegram). Nothing leaves the wallet, so no review screen is
+needed.
+```json
+{ "amount": 21000, "memo": "Coffee" }
+```
+```json
+{ "payment_hash": "…", "invoice": "lnbc…", "amount": 21000, "memo": "Coffee",
+  "expires_at": "2026-12-31T10:00:00Z" }
+```
+`amount` is whole sats, 1 to `max_amount`; `memo` at most `max_memo_length`
+characters. 10 invoices per minute per wallet. When it is paid, lnbits calls
+the bot's webhook as for any invoice: the bot checks the payment with lnbits,
+counts it once and messages a Telegram member. `503` `invoice_unavailable`
+when lnbits can't make one.
+
+### `GET /invoice/{payment_hash}`
+Whether one of **your** invoices was paid (another wallet's answers `404`;
+lnbits is asked with your wallet's key). Polls share the 30 per minute of
+`/transfers/{id}`.
+```json
+{ "payment_hash": "…", "status": "pending", "amount": 21000,
+  "expires_at": "2026-12-31T10:00:00Z" }
+```
+`status` is `pending`, `paid` (lnbits says it settled) or `expired` (past its
+expiry unpaid, or failed). `503` `status_unavailable` when lnbits doesn't
+answer.
+
 ### `GET /transfers/{id}`
 Current state of one of **your** transfers (others get `404`). Poll it every
 2–3 seconds while the status is `processing`, and
@@ -302,7 +331,7 @@ same `payment_hash` as the transfer's row in `/api/v1/usertransactions`.
 | 401 | `login_required`: `X-BDB-User` sent to `/api/v1/init`. |
 | 401 | `bad_service_signature`: the DCA backend's P2P signature is missing, wrong, expired or replayed. A server bug, not a user error. |
 | 403 | `forbidden` (caller's IP not in `api.p2p.allowed_networks`), `sender_not_found` (no wallet yet: call `POST /api/v1/init`), `sender_not_allowed` |
-| 503 | `wallet_unavailable` (wallet creation failed; retry) |
+| 503 | `wallet_unavailable` (wallet creation failed; retry), `invoice_unavailable`, `status_unavailable` (lnbits didn't answer; retry) |
 | 404 | `recipient_not_found`, `not_found` |
 | 409 | `idempotency_conflict`, `in_progress` |
 | 429 | `rate_limited` |

@@ -251,6 +251,9 @@ func settlementOf(p LNbitsPayment) PaymentSettlement {
 //
 // The last shape carries no status at all, which is why a missing status is
 // never read as a failure.
+// ClassifyPayment is classifyPayment for other packages.
+func ClassifyPayment(p LNbitsPayment) PaymentState { return classifyPayment(p) }
+
 func classifyPayment(p LNbitsPayment) PaymentState {
 	if p.Paid {
 		return PaymentStateSettled
