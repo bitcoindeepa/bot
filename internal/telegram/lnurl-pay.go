@@ -4,12 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io/ioutil"
+	"io"
 	"net/url"
 	"strconv"
 	"strings"
 
-	"github.com/LightningTipBot/LightningTipBot/internal/network"
 	"github.com/LightningTipBot/LightningTipBot/internal/telegram/intercept"
 
 	"github.com/LightningTipBot/LightningTipBot/internal/errors"
@@ -63,8 +62,9 @@ func (bot *TipBot) lnurlPayHandler(ctx intercept.Context, payParams *LnurlPaySta
 	// check if memo is present in command
 	memo := GetMemoFromCommand(m.Text, memoStartsAt)
 	// shorten memo to allowed length
-	if len(memo) > int(payParams.LNURLPayParams.CommentAllowed) {
-		memo = memo[:payParams.LNURLPayParams.CommentAllowed]
+	// commentAllowed counts characters: cut on a rune boundary
+	if r := []rune(memo); len(r) > int(payParams.LNURLPayParams.CommentAllowed) {
+		memo = string(r[:payParams.LNURLPayParams.CommentAllowed])
 	}
 	if len(memo) > 0 {
 		payParams.Comment = memo
@@ -161,7 +161,7 @@ func (bot *TipBot) lnurlPayHandlerSend(ctx intercept.Context) (intercept.Context
 		bot.tryEditMessage(statusMsg, Translate(ctx, "errorTryLaterMessage"))
 		return ctx, err
 	}
-	client, err := network.GetClientForScheme(callbackUrl)
+	client, err := userURLClient(callbackUrl)
 	if err != nil {
 		log.Errorf("[lnurlPayHandlerSend] Error: %s", err.Error())
 		bot.tryEditMessage(statusMsg, Translate(ctx, "errorTryLaterMessage"))
@@ -183,7 +183,8 @@ func (bot *TipBot) lnurlPayHandlerSend(ctx intercept.Context) (intercept.Context
 		bot.tryEditMessage(statusMsg, Translate(ctx, "errorTryLaterMessage"))
 		return ctx, err
 	}
-	body, err := ioutil.ReadAll(res.Body)
+	defer res.Body.Close()
+	body, err := io.ReadAll(res.Body) // capped by the client
 	if err != nil {
 		log.Errorf("[lnurlPayHandlerSend] Error: %s", err.Error())
 		bot.tryEditMessage(statusMsg, Translate(ctx, "errorTryLaterMessage"))
@@ -191,7 +192,11 @@ func (bot *TipBot) lnurlPayHandlerSend(ctx intercept.Context) (intercept.Context
 	}
 
 	var response2 lnurl.LNURLPayValues
-	json.Unmarshal(body, &response2)
+	if err := json.Unmarshal(body, &response2); err != nil {
+		log.Errorf("[lnurlPayHandlerSend] invalid callback response (HTTP %d): %v", res.StatusCode, err)
+		bot.tryEditMessage(statusMsg, fmt.Sprintf(Translate(ctx, "lnurlPaymentFailed"), "Could not receive invoice."))
+		return ctx, fmt.Errorf("invalid LNURL-pay callback response: %w", err)
+	}
 	if response2.Status == "ERROR" || len(response2.PR) < 1 {
 		error_reason := "Could not receive invoice."
 		if len(response2.Reason) > 0 {
@@ -200,6 +205,14 @@ func (bot *TipBot) lnurlPayHandlerSend(ctx intercept.Context) (intercept.Context
 		log.Errorf("[lnurlPayHandlerSend] Error in LNURLPayValues: %s", error_reason)
 		bot.tryEditMessage(statusMsg, fmt.Sprintf(Translate(ctx, "lnurlPaymentFailed"), error_reason))
 		return ctx, fmt.Errorf("error in LNURLPayValues: %s", error_reason)
+	}
+
+	// The server is untrusted: never pay an invoice for another amount or
+	// one not committed to the metadata the user saw (LUD-06).
+	if err := lnbits.CheckLNURLPayInvoice(response2.PR, lnurlPayState.Amount, lnurlPayState.LNURLPayParams.EncodedMetadata); err != nil {
+		log.Warnf("[lnurlPayHandlerSend] refusing invoice from %s: %v", callbackUrl.Host, err)
+		bot.tryEditMessage(statusMsg, fmt.Sprintf(Translate(ctx, "lnurlPaymentFailed"), "The invoice from the recipient does not match this payment."))
+		return ctx, err
 	}
 
 	// all good

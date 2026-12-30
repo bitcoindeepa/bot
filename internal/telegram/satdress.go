@@ -60,7 +60,7 @@ func parseUserSettingInput(ctx intercept.Context, m *tb.Message) (satdress.Backe
 		var pem []byte
 		if splitlen == 6 {
 			cert := splits[5]
-			pem := parseCertificateToPem(cert)
+			pem = parseCertificateToPem(cert)
 			if len(pem) < 1 {
 				return params, fmt.Errorf("certificate has invalid format")
 			}

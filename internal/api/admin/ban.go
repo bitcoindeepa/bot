@@ -14,7 +14,7 @@ import (
 func (s Service) UnbanUser(w http.ResponseWriter, r *http.Request) {
 	user, err := s.getUserByTelegramId(r)
 	if err != nil {
-		log.Errorf("[ADMIN] could not ban user: %v", err)
+		log.Errorf("[ADMIN] could not unban user: %v", err)
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
