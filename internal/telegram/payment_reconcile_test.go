@@ -317,6 +317,11 @@ func TestPaymentEventMessage(t *testing.T) {
 	if m := paymentEventMessage(p, paymentEventReturned); m != "" {
 		t.Errorf("failure the command already reported: %q", m)
 	}
+	// The command said it was taking longer, not that it failed
+	p.ToldPending = true
+	if m := paymentEventMessage(p, paymentEventReturned); !strings.HasPrefix(m, "↩️") {
+		t.Errorf("unclear send that then failed: %q", m)
+	}
 }
 
 // A payment the user was told is on its way: one "still being delivered"
@@ -399,10 +404,10 @@ func TestPayPendingMessage(t *testing.T) {
 	}
 }
 
-// When the pay request errored, the command already said the payment failed:
-// a failure is still resolved and the balance refreshed (the message is
-// skipped, see TestPaymentEventMessage), and a success is never reported
-// as returned.
+// When the pay request errored and the command said the payment failed, a
+// failure is still resolved and the balance refreshed (the message is skipped,
+// see TestPaymentEventMessage). A success is never reported as returned: the
+// user, who may have been told it failed, hears it was delivered.
 func TestReconcileAfterPayError(t *testing.T) {
 	f := newReconFixture(t)
 	f.r.Track("w1", reconHashA, 1000)
@@ -418,6 +423,48 @@ func TestReconcileAfterPayError(t *testing.T) {
 	f.pass()
 	if len(f.returned) != 1 || !f.returned[0].PayErrored || f.returned[0].PaymentHash != reconHashA {
 		t.Errorf("returned = %+v", f.returned)
+	}
+	if len(f.delivered) != 1 || f.delivered[0].PaymentHash != reconHashB {
+		t.Errorf("delivered = %+v", f.delivered)
+	}
+}
+
+// A Telegram command whose send was unclear tells the sender it is taking
+// longer and asks the job to follow up; the job then tells them the outcome,
+// either way, once.
+func TestUnresolvedSendNoticeFollowsUp(t *testing.T) {
+	saved := formatPaymentSats
+	defer func() { formatPaymentSats = saved }()
+	formatPaymentSats = func(sats int64) string { return fmt.Sprintf("%d sat", sats) }
+
+	for _, final := range []lnbits.PaymentState{lnbits.PaymentStateSettled, lnbits.PaymentStateFailed} {
+		f := newReconFixture(t)
+		bot := &TipBot{Bunt: f.r.db}
+		f.r.Track("w1", reconHashA, 5_000_000)
+		f.r.Sent("w1", reconHashA, true) // the pay request errored
+		tx := &Transaction{Amount: 5000, FromWallet: "w1", Invoice: lnbits.Invoice{PaymentHash: reconHashA}}
+		if m := bot.unresolvedSendNotice(tx); !strings.Contains(m, "Don't send it again") || !strings.Contains(m, "5000 sat") {
+			t.Fatalf("followed notice: %q", m)
+		}
+		f.states[reconHashA] = final
+		f.clock = f.clock.Add(2 * time.Minute)
+		f.pass()
+		f.passLater()
+		want := map[lnbits.PaymentState][2]int{lnbits.PaymentStateSettled: {1, 0}, lnbits.PaymentStateFailed: {0, 1}}[final]
+		if len(f.delivered) != want[0] || len(f.returned) != want[1] {
+			t.Fatalf("%s: delivered %d, returned %d", final, len(f.delivered), len(f.returned))
+		}
+		if final == lnbits.PaymentStateFailed && paymentEventMessage(f.returned[0], paymentEventReturned) == "" {
+			t.Error("the sats coming back after an unclear send must be told")
+		}
+	}
+
+	// Nothing follows it (the job is off): ask them to check first
+	f := newReconFixture(t)
+	bot := &TipBot{Bunt: f.r.db}
+	tx := &Transaction{Amount: 5000, FromWallet: "w1", Invoice: lnbits.Invoice{PaymentHash: reconHashA}}
+	if m := bot.unresolvedSendNotice(tx); !strings.Contains(m, "/balance") || strings.Contains(m, "we'll tell you") {
+		t.Errorf("unfollowed notice: %q", m)
 	}
 }
 

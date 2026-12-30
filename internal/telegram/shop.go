@@ -3,6 +3,7 @@ package telegram
 import (
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"strings"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/LightningTipBot/LightningTipBot/internal/str"
 	"github.com/eko/gocache/store"
 	log "github.com/sirupsen/logrus"
+	"github.com/tidwall/buntdb"
 	tb "gopkg.in/lightningtipbot/telebot.v3"
 )
 
@@ -849,18 +851,51 @@ func (bot *TipBot) shopConfirmBuyHandler(ctx intercept.Context) (intercept.Conte
 	// fromUserStr := GetUserStr(from.Telegram)
 	// fromUserStrMd := GetUserStrMd(from.Telegram)
 	toUserStr := GetUserStr(to.Telegram)
-	toUserStrMd := GetUserStrMd(to.Telegram)
 	amount := item.Price
 	if amount <= 0 {
 		log.Errorf("[shopConfirmBuyHandler] item has no price.")
 		return ctx, errors.Create(errors.InvalidAmountError)
 	}
+	// One purchase of an item per buyer at a time. A second tap waits for the
+	// first, and a purchase whose outcome is not known blocks a repeat until
+	// it is: the sats may still arrive.
+	key := shopPurchaseKey(user.Telegram.ID, shop.ID, itemID)
+	held, created, err := bot.Bunt.GetOrSet(key, shopPurchasePaying, shopPurchasePayingTTL)
+	if err != nil {
+		log.Errorf("[shopConfirmBuyHandler] could not take the purchase lock: %v", err)
+		return ctx, err
+	}
+	if !created {
+		retry, response := bot.shopRetryUnresolvedPurchase(ctx, key, held, shop, &item, itemID, from, to)
+		if !retry {
+			ctx.Context = context.WithValue(ctx, "callback_response", response)
+			return ctx, nil
+		}
+		// The earlier payment failed: pay now, under a fresh lock.
+		if _, created, err = bot.Bunt.GetOrSet(key, shopPurchasePaying, shopPurchasePayingTTL); err != nil || !created {
+			ctx.Context = context.WithValue(ctx, "callback_response", shopPurchaseWaitMessage)
+			return ctx, nil
+		}
+	}
+
 	transactionMemo := fmt.Sprintf("🛍 Shop from %s.", toUserStr)
 	t := NewTransaction(bot, from, to, amount, TransactionType("shop"))
 	t.Memo = transactionMemo
 
 	success, err := t.Send()
+	if stderrors.Is(err, ErrSendUnresolved) {
+		log.Warnf("[shop] outcome of %s not known yet: %v", t.Invoice.PaymentHash, err)
+		if err := setShopPurchaseUnresolved(bot.Bunt, key, t.Invoice.PaymentHash); err != nil {
+			log.Errorf("[shop] could not remember unresolved purchase %s: %v", t.Invoice.PaymentHash, err)
+		}
+		ctx.Context = context.WithValue(ctx, "callback_response", "⏳ This purchase is taking longer than usual.")
+		bot.trySendMessage(from.Telegram, bot.unresolvedSendNotice(t)+"\n\n"+shopPurchaseRetryHint)
+		return ctx, nil
+	}
 	if !success || err != nil {
+		if err := bot.Bunt.DeleteIfValue(key, shopPurchasePaying); err != nil {
+			log.Warnf("[shop] could not release purchase lock %s: %v", key, err)
+		}
 		// bot.trySendMessage(c.Sender, sendErrorMessage)
 		errmsg := fmt.Sprintf("[shop] Error: Transaction failed. %s", err.Error())
 		log.Errorln(errmsg)
@@ -871,17 +906,90 @@ func (bot *TipBot) shopConfirmBuyHandler(ctx intercept.Context) (intercept.Conte
 		// bot.trySendMessage(user.Telegram, i18n.Translate(user.Telegram.LanguageCode, "sendErrorMessage"), &tb.ReplyMarkup{})
 		return ctx, errors.New(errors.UnknownError, err)
 	}
-	// bot.trySendMessage(user.Telegram, fmt.Sprintf("🛍 %d sat sent to %s.", amount, toUserStrMd), &tb.ReplyMarkup{})
-	shopItemTitle := "an item"
-	if len(item.Title) > 0 {
-		shopItemTitle = fmt.Sprintf("%s", item.Title)
+	if err := bot.Bunt.DeleteIfValue(key, shopPurchasePaying); err != nil {
+		log.Warnf("[shop] could not release purchase lock %s: %v", key, err)
 	}
 	ctx.Context = context.WithValue(ctx, "callback_response", "🛍 Purchase successful.")
-	bot.trySendMessage(to.Telegram, fmt.Sprintf("🛍 Someone bought `%s` from your shop `%s` for `%s`.", str.MarkdownEscape(shopItemTitle), str.MarkdownEscape(shop.Title), utils.FormatSats(amount)))
-	bot.trySendMessage(from.Telegram, fmt.Sprintf("🛍 You bought `%s` from %s's shop `%s` for `%s`.", str.MarkdownEscape(shopItemTitle), toUserStrMd, str.MarkdownEscape(shop.Title), utils.FormatSats(amount)))
-	log.Infof("[🛍 shop] %s bought from %s shop: %s item: %s for %s.", toUserStr, GetUserStr(to.Telegram), shop.Title, shopItemTitle, utils.FormatSats(amount))
-	bot.shopSendItemFilesToUser(ctx, user, itemID)
+	bot.shopCompletePurchase(ctx, shop, &item, itemID, from, to)
 	return ctx, nil
+}
+
+const (
+	shopPurchasePaying = "paying"
+	// Long enough for any pay request and its outcome check; a crash mid-pay
+	// frees the item after this.
+	shopPurchasePayingTTL = 15 * time.Minute
+	// How long an unclear purchase blocks a repeat. The payment job settles
+	// or returns nearly all of them well within this.
+	shopPurchaseUnresolvedTTL = 72 * time.Hour
+	shopPurchaseWaitMessage   = "⏳ Your purchase of this item is still going through."
+	shopPurchaseRetryHint     = "If it goes through, tap Buy again to get your item. You won't be charged twice. If anything is unclear, contact the seller."
+)
+
+func shopPurchaseKey(buyerID int64, shopID, itemID string) string {
+	return fmt.Sprintf("shop-purchase:%d:%s:%s", buyerID, shopID, itemID)
+}
+
+// setShopPurchaseUnresolved replaces the purchase lock with the payment hash
+// of a purchase whose outcome is not known, so the next tap can look it up.
+func setShopPurchaseUnresolved(db *storage.DB, key, paymentHash string) error {
+	return db.Update(func(tx *buntdb.Tx) error {
+		_, _, err := tx.Set(key, paymentHash, &buntdb.SetOptions{Expires: true, TTL: shopPurchaseUnresolvedTTL})
+		return err
+	})
+}
+
+// shopRetryUnresolvedPurchase handles a tap on Buy while key is held. held is
+// either shopPurchasePaying (another tap is paying right now) or the hash of
+// an earlier purchase whose outcome was not known. It reports true only when
+// that earlier payment failed, so the caller may pay again; otherwise
+// response is the answer to the tap. If it settled, the buyer gets the item
+// now without paying twice.
+func (bot *TipBot) shopRetryUnresolvedPurchase(ctx intercept.Context, key, held string, shop *Shop, item *ShopItem, itemID string, from, to *lnbits.User) (retry bool, response string) {
+	if held == shopPurchasePaying {
+		return false, shopPurchaseWaitMessage
+	}
+	s, found, err := bot.Client.PriorPayment(*from.Wallet, held)
+	switch {
+	case err == nil && found && s.State == lnbits.PaymentStateSettled:
+		claimed, cerr := bot.Bunt.ClaimOnce("shop-purchase-done:"+held, shopPurchaseUnresolvedTTL)
+		if cerr != nil || !claimed {
+			return false, shopPurchaseWaitMessage
+		}
+		if err := bot.Bunt.DeleteIfValue(key, held); err != nil {
+			log.Warnf("[shop] could not clear purchase %s: %v", key, err)
+		}
+		log.Infof("[shop] unresolved purchase %s settled; delivering the item", held)
+		bot.shopCompletePurchase(ctx, shop, item, itemID, from, to)
+		return false, "🛍 Your earlier payment went through."
+	case err == nil && found && s.State == lnbits.PaymentStateFailed:
+		if err := bot.Bunt.DeleteIfValue(key, held); err != nil {
+			log.Warnf("[shop] could not clear purchase %s: %v", key, err)
+			return false, shopPurchaseWaitMessage
+		}
+		return true, ""
+	default:
+		if err != nil {
+			log.Warnf("[shop] could not look up purchase %s: %v", held, err)
+		}
+		bot.trySendMessage(from.Telegram, "⏳ Your earlier payment for this item has not been confirmed yet. Don't pay again: we'll tell you here when it's delivered, then tap Buy to get your item.")
+		return false, shopPurchaseWaitMessage
+	}
+}
+
+// shopCompletePurchase tells the seller and the buyer about a paid purchase
+// and sends the buyer the item's files.
+func (bot *TipBot) shopCompletePurchase(ctx intercept.Context, shop *Shop, item *ShopItem, itemID string, from, to *lnbits.User) {
+	toUserStr := GetUserStr(to.Telegram)
+	toUserStrMd := GetUserStrMd(to.Telegram)
+	shopItemTitle := "an item"
+	if len(item.Title) > 0 {
+		shopItemTitle = item.Title
+	}
+	bot.trySendMessage(to.Telegram, fmt.Sprintf("🛍 Someone bought `%s` from your shop `%s` for `%s`.", str.MarkdownEscape(shopItemTitle), str.MarkdownEscape(shop.Title), utils.FormatSats(item.Price)))
+	bot.trySendMessage(from.Telegram, fmt.Sprintf("🛍 You bought `%s` from %s's shop `%s` for `%s`.", str.MarkdownEscape(shopItemTitle), toUserStrMd, str.MarkdownEscape(shop.Title), utils.FormatSats(item.Price)))
+	log.Infof("[🛍 shop] %s bought from %s shop: %s item: %s for %s.", GetUserStr(from.Telegram), toUserStr, shop.Title, shopItemTitle, utils.FormatSats(item.Price))
+	bot.shopSendItemFilesToUser(ctx, from, itemID)
 }
 
 // shopSendItemFilesToUser is a handler function to send itemID's files to the user

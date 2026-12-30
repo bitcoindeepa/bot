@@ -19,8 +19,8 @@ import (
 
 func LoggingMiddleware(prefix string, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		log.Tracef("[%s] %s %s", prefix, r.Method, r.URL.Path)
 		if log.IsLevelEnabled(log.TraceLevel) {
-			log.Tracef("[%s] %s %s", prefix, r.Method, r.URL.Path)
 			log.Tracef("[%s]\n%s", prefix, dump(r))
 		}
 		next.ServeHTTP(w, r)
@@ -28,7 +28,7 @@ func LoggingMiddleware(prefix string, next http.HandlerFunc) http.HandlerFunc {
 }
 
 // redactedHeaders never reach the logs: they carry keys or signatures.
-var redactedHeaders = []string{"Authorization", "X-Api-Key", "X-Signature", "X-Wallet-Signature", "Cookie", "Proxy-Authorization"}
+var redactedHeaders = []string{"Authorization", "X-Api-Key", "X-Signature", "X-Wallet-Signature", "Cookie", "Proxy-Authorization", InitDataHeader, IDTokenHeader}
 
 type AuthType struct {
 	Type    string
@@ -197,4 +197,3 @@ func (s *signatureSet) claim(sig string, ttl time.Duration) bool {
 	s.seen[sig] = now.Add(ttl)
 	return true
 }
-

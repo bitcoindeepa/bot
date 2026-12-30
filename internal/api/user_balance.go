@@ -34,6 +34,7 @@ type UserBalanceResponse struct {
 	Success             bool         `json:"success"`
 	TelegramID          int64        `json:"telegram_id"`
 	AccountID           string       `json:"account_id,omitempty"`
+	Kind                string       `json:"kind,omitempty"`        // "telegram" or "web" (made in the app); not set on a failure
 	Balance             int64        `json:"balance"`               // Whole wallet in satoshis, pots included
 	BalanceLKR          string       `json:"balance_lkr,omitempty"` // LKR conversion
 	AvailableBalance    int64        `json:"available_balance"`     // Spendable sats (wallet minus pots and in-flight payments)
@@ -111,6 +112,7 @@ func (s Service) UserBalance(w http.ResponseWriter, r *http.Request) {
 		Success:             true,
 		TelegramID:          req.TelegramID,
 		AccountID:           telegram.AccountIDOf(user),
+		Kind:                telegram.WalletKind(user),
 		Balance:             balance,
 		BalanceLKR:          balanceLKR,
 		AvailableBalance:    available,

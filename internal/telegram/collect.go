@@ -3,6 +3,7 @@ package telegram
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -201,9 +202,11 @@ func (bot *TipBot) CollectTransfer(c *CollectRequest) (*P2PTransfer, error) {
 	return bot.P2PGet(c.TransferID())
 }
 
-// collectApprove takes the approve decision and creates the transfer.
-// created is true only for the caller that won the decision; only that
-// caller runs the transfer. A repeat gets the existing transfer.
+// collectApprove takes the approve decision and creates the transfer. created
+// is true only for the one caller whose transfer was stored; only that caller
+// runs it. A repeat gets the existing transfer. If the bot stopped after the
+// decision but before the transfer was stored, nothing was paid: a repeat
+// within the request's window creates it, a later one ends it as failed.
 func (bot *TipBot) collectApprove(c *CollectRequest, payer *lnbits.User) (t *P2PTransfer, created bool, err error) {
 	if UserKey(payer) != c.PayerKey() {
 		return nil, false, p2pErr("not_found", "Request not found.")
@@ -214,23 +217,40 @@ func (bot *TipBot) collectApprove(c *CollectRequest, payer *lnbits.User) (t *P2P
 	if c.Status != CollectPending && c.Status != CollectApproved {
 		return nil, false, p2pErr("request_closed", "This request is %s.", c.Status)
 	}
+	tooLate := false
 	if !bot.collectDecide(c, CollectApproved) {
 		if c.Status != CollectApproved {
 			return nil, false, p2pErr("request_closed", "This request is %s.", c.Status)
 		}
 		t, err := bot.CollectTransfer(c)
-		if err != nil {
+		if err == nil {
+			return t, false, nil
+		}
+		if !errors.Is(err, buntdb.ErrNotFound) {
 			return nil, false, p2pErr("in_progress", "This request is being paid. Check again in a moment.")
 		}
-		return t, false, nil
+		tooLate = time.Now().After(c.ExpiresAt)
 	}
 	t = &P2PTransfer{
 		Base: storage.New(storage.ID(c.TransferID())), Kind: P2PKindInternal, Status: P2PProcessing,
 		FromTelegramID: TelegramIDOf(payer), FromAccountID: AccountIDOf(payer), FromUserKey: UserKey(payer), ToUserKey: c.ToUserKey, ToTelegramID: c.ToTelegramID, ToAccountID: c.ToAccountID, ToUsername: c.ToUsername, ToName: c.ToName,
 		Amount: c.Amount, Memo: c.Memo, IdempotencyKey: "collect:" + c.ID, CollectID: c.ID,
 	}
-	if err := bot.p2pSave(t); err != nil {
-		bot.p2pEnd(t, P2PFailed, "Could not start the payment. Nothing was sent.", nil)
+	// Stored only if no other call stored it first, so nobody can overwrite a
+	// transfer that is already running.
+	created, err = bot.Bunt.SetWithTTLUnless(t, t.Key(), p2pRecordTTL)
+	if err != nil {
+		log.Errorf("[collect] Could not store transfer %s: %v", t.ID, err)
+		return nil, false, p2pErr("in_progress", "This request could not be started. Try again in a moment.")
+	}
+	if !created {
+		if t, err = bot.CollectTransfer(c); err != nil {
+			return nil, false, p2pErr("in_progress", "This request is being paid. Check again in a moment.")
+		}
+		return t, false, nil
+	}
+	if tooLate {
+		bot.p2pEnd(t, P2PFailed, "The payment was interrupted. Nothing was sent.", nil)
 	}
 	return t, true, nil
 }

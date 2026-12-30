@@ -1,6 +1,7 @@
 package telegram
 
 import (
+	stderrors "errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -302,6 +303,7 @@ func (bot *TipBot) confirmSendBatchHandler(ctx intercept.Context) (intercept.Con
 	// Execute transfers sequentially
 	var succeeded []string
 	var failed []string
+	var unconfirmed []string // may have gone through: never listed as failed
 	var totalSent int64
 	var progressLines []string
 	totalEntries := len(batchData.Entries)
@@ -335,6 +337,19 @@ func (bot *TipBot) confirmSendBatchHandler(ctx intercept.Context) (intercept.Con
 		}
 
 		success, err := t.Send()
+		if stderrors.Is(err, ErrSendUnresolved) {
+			// May have gone through: stop here like a failure, but don't call it one
+			log.Warnf("[sendbatch] outcome of %s to @%s not known yet: %v", t.Invoice.PaymentHash, entry.ToUsername, err)
+			unconfirmed = append(unconfirmed, fmt.Sprintf("@%s — %s", str.MarkdownEscape(entry.ToUsername), thirdparty.FormatSatsWithLKR(entry.Amount)))
+			progressLines = append(progressLines, fmt.Sprintf("⏳ @%s — not confirmed yet", str.MarkdownEscape(entry.ToUsername)))
+			bot.tryEditMessage(progressMessage, fmt.Sprintf("⏳ *%d/%d Processing batch send...*\n\n%s",
+				i+1, totalEntries, strings.Join(progressLines, "\n")), &tb.ReplyMarkup{})
+			bot.trySendMessage(from.Telegram, bot.unresolvedSendNotice(t))
+			for _, remaining := range batchData.Entries[i+1:] {
+				failed = append(failed, fmt.Sprintf("@%s — skipped", str.MarkdownEscape(remaining.ToUsername)))
+			}
+			break
+		}
 		if !success || err != nil {
 			log.Errorf("[sendbatch] transfer to @%s failed: %s", entry.ToUsername, err.Error())
 			if bot.ErrorLogger != nil {
@@ -390,6 +405,11 @@ func (bot *TipBot) confirmSendBatchHandler(ctx intercept.Context) (intercept.Con
 		for _, s := range succeeded {
 			resultLines = append(resultLines, s)
 		}
+	}
+
+	if len(unconfirmed) > 0 {
+		resultLines = append(resultLines, "\n*⏳ Not confirmed yet (don't send these again yet):*")
+		resultLines = append(resultLines, unconfirmed...)
 	}
 
 	if len(failed) > 0 {

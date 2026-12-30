@@ -30,6 +30,9 @@ const (
 	// responseWriteMargin is held back from ServerWriteTimeout so there is
 	// always room to serialise and flush the response.
 	responseWriteMargin = 10 * time.Second
+
+	// readHeaderTimeout limits how long a client may take to send its headers.
+	readHeaderTimeout = 10 * time.Second
 )
 
 // MaxRequestBodyBytes caps every request body the API servers accept. The
@@ -42,6 +45,8 @@ func NewServer(address string) *Server {
 		// Good practice: enforce timeouts for servers you create!
 		WriteTimeout: ServerWriteTimeout,
 		ReadTimeout:  ServerWriteTimeout,
+
+		ReadHeaderTimeout: readHeaderTimeout,
 	}
 	apiServer := &Server{
 		httpServer: srv,

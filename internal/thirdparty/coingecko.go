@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -210,10 +211,83 @@ func LKRToSat(amount float64) (int64, error) {
 	return sats, nil
 }
 
-// FormatSatsWithLKR formats sats amount with LKR conversion in the format: {amount} sats (රු. {lkr_amount})
+const (
+	// displayPriceWait is how long an answer or a message waits for a price
+	// that is only shown next to the sats.
+	displayPriceWait = 300 * time.Millisecond
+	// displayPriceMaxAge is how old a price may be to still be shown.
+	displayPriceMaxAge = time.Hour
+	// displayPriceRetry is the pause after a failed refresh.
+	displayPriceRetry = 30 * time.Second
+)
+
+// displayPrice is the LKR price per sat to show next to an amount. Payments,
+// balances and new wallets are answered with it, so it never holds one up for a
+// slow price source: one refresh runs in the background for everybody, and
+// meanwhile the last price is used.
+type displayPrice struct {
+	mu        sync.Mutex
+	lkrPerSat float64
+	at        time.Time
+	failedAt  time.Time
+	refresh   chan struct{} // closed when the running refresh ends; nil = none
+	fetch     func() (float64, float64, error)
+}
+
+var shownPrice = &displayPrice{fetch: GetSatPrice}
+
+func (d *displayPrice) get() (float64, bool) {
+	d.mu.Lock()
+	if time.Since(d.at) >= 10*time.Minute && d.refresh == nil && time.Since(d.failedAt) >= displayPriceRetry {
+		done := make(chan struct{})
+		d.refresh = done
+		go d.update(done)
+	}
+	running, known := d.refresh, d.usable()
+	d.mu.Unlock()
+
+	// Nothing to show yet: give the first fetch a moment.
+	if !known && running != nil {
+		select {
+		case <-running:
+		case <-time.After(displayPriceWait):
+		}
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.lkrPerSat, d.usable()
+}
+
+func (d *displayPrice) usable() bool {
+	return !d.at.IsZero() && time.Since(d.at) < displayPriceMaxAge
+}
+
+func (d *displayPrice) update(done chan struct{}) {
+	price, _, err := d.fetch()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err != nil || price <= 0 {
+		d.failedAt = time.Now()
+	} else {
+		d.lkrPerSat, d.at = price, time.Now()
+	}
+	d.refresh = nil
+	close(done)
+}
+
+// DisplayLKRPerSat is the LKR price per sat to show next to an amount, false
+// while no recent one is known. See displayPrice: never to calculate with.
+func DisplayLKRPerSat() (float64, bool) {
+	return shownPrice.get()
+}
+
+// FormatSatsWithLKR formats an amount for display: {amount} sats (රු. {lkr_amount}),
+// without the LKR part while no recent price is known. It does not wait for a
+// slow price source (see displayPrice); to calculate with a price, use
+// GetSatPrice.
 func FormatSatsWithLKR(amount int64) string {
-	lkrPerSat, _, err := GetSatPrice()
-	if err != nil {
+	lkrPerSat, ok := DisplayLKRPerSat()
+	if !ok {
 		return utils.FormatSats(amount)
 	}
 	lkrValue := lkrPerSat * float64(amount)
