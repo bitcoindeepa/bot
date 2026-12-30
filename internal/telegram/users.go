@@ -40,6 +40,11 @@ func GetUserStr(user *tb.User) string {
 	return userStr
 }
 
+// linkText makes a name safe as the text of a Markdown link. Telegram takes
+// everything up to the first "]" literally and allows no escapes in there, so a
+// name with brackets would end the link early and could add one of its own.
+var linkText = strings.NewReplacer("[", "(", "]", ")")
+
 func GetUserStrMd(user *tb.User) string {
 	if user == nil {
 		return "unknown"
@@ -47,7 +52,7 @@ func GetUserStrMd(user *tb.User) string {
 	userStr := fmt.Sprintf("@%s", user.Username)
 	// if user does not have a username
 	if len(userStr) < 2 && user.FirstName != "" {
-		userStr = fmt.Sprintf("[%s](tg://user?id=%d)", user.FirstName, user.ID)
+		userStr = fmt.Sprintf("[%s](tg://user?id=%d)", linkText.Replace(user.FirstName), user.ID)
 		return userStr
 	} else if len(userStr) < 2 {
 		userStr = fmt.Sprintf("[%d](tg://user?id=%d)", user.ID, user.ID)
@@ -88,8 +93,12 @@ func (bot *TipBot) GetUserBalance(user *lnbits.User) (amount int64, err error) {
 		return
 	}
 	user.Wallet.Balance = wallet.Balance
-	err = UpdateUserRecord(user, *bot)
-	if err != nil {
+	// Only the balance: user may have been loaded a while ago (before a payment,
+	// or from a stored inline send), and writing the whole row back would undo
+	// whatever changed since, like a ban.
+	if err = bot.DB.Users.Model(&lnbits.User{}).Where("name = ?", user.Name).
+		UpdateColumns(map[string]interface{}{"wallet_balance": wallet.Balance, "updated_at": time.Now()}).Error; err != nil {
+		log.Errorf("[GetUserBalance] Could not save the balance of %s: %v", GetUserStr(user.Telegram), err)
 		return
 	}
 	// msat to sat
@@ -121,7 +130,7 @@ func (bot *TipBot) GetUserAvailableBalance(user *lnbits.User) (amount int64, err
 		availableBalance = 0
 	}
 
-	log.Debugf("[GetUserAvailableBalance] %s's available balance: %d sat (wallet: %d, pots: %d)\n", 
+	log.Debugf("[GetUserAvailableBalance] %s's available balance: %d sat (wallet: %d, pots: %d)\n",
 		GetUserStr(user.Telegram), availableBalance, walletBalance, potBalance)
 
 	return availableBalance, nil
@@ -156,6 +165,11 @@ func (bot *TipBot) UserExists(user *tb.User) (*lnbits.User, bool) {
 		return nil, false
 	}
 	return lnbitUser, true
+}
+
+// Banned reports whether an admin banned u.
+func Banned(u *lnbits.User) bool {
+	return u != nil && (u.Banned || (u.Wallet != nil && strings.HasPrefix(u.Wallet.Adminkey, "banned_")))
 }
 
 func (bot *TipBot) UserIsBanned(user *lnbits.User) bool {

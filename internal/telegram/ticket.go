@@ -45,7 +45,9 @@ func (bot *TipBot) handleTelegramNewMember(ctx intercept.Context) (intercept.Con
 		}
 	}
 
-	ownerUser, err := GetUser(group.Owner, *bot)
+	// group.Owner was stored when the group was set up: only look the owner up,
+	// don't write these old details (like a former username) back.
+	ownerUser, err := GetLnbitsUser(group.Owner, *bot)
 	if err != nil {
 		log.Errorln("[TICKET] Error: no owner found")
 		return ctx, err

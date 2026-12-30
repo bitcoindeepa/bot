@@ -2,6 +2,7 @@ package telegram
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"strings"
 	"time"
@@ -112,6 +113,12 @@ func (bot *TipBot) tipHandler(ctx intercept.Context) (intercept.Context, error) 
 	t := NewTransaction(bot, from, to, amount, TransactionType("tip"), TransactionChat(m.Chat))
 	t.Memo = transactionMemo
 	success, err := t.Send()
+	if stderrors.Is(err, ErrSendUnresolved) {
+		log.Warnf("[/tip] outcome of %s not known yet: %v", t.Invoice.PaymentHash, err)
+		NewMessage(m, WithDuration(0, bot))
+		bot.trySendMessage(m.Sender, bot.unresolvedSendNotice(t))
+		return ctx, nil
+	}
 	if !success {
 		NewMessage(m, WithDuration(0, bot))
 		bot.trySendMessage(m.Sender, fmt.Sprintf("%s: %s", Translate(ctx, "tipErrorMessage"), Translate(ctx, "tipUndefinedErrorMsg")))

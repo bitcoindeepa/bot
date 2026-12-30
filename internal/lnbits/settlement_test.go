@@ -198,6 +198,8 @@ func TestPriorPayment(t *testing.T) {
 		{name: "settled", status: 200, body: `{"paid":true,"preimage":"6f1a2b"}`, wantFound: true, wantState: PaymentStateSettled},
 		{name: "in flight", status: 200, body: `{"paid":false,"status":"pending"}`, wantFound: true, wantState: PaymentStatePending},
 		{name: "failed", status: 200, body: `{"paid":false,"status":"failed"}`, wantFound: true, wantState: PaymentStateFailed},
+		{name: "lnbits stopped, the host answers", status: 404, body: `{"status":"error","code":404,"message":"Application not found"}`, wantErr: true},
+		{name: "404 page", status: 404, body: `<html>not found</html>`, wantErr: true},
 		{name: "lnbits down", status: 502, body: `bad gateway`, wantErr: true},
 	}
 	for _, tt := range tests {

@@ -155,6 +155,15 @@ func HasTelegram(u *lnbits.User) bool {
 	return u != nil && u.Telegram != nil && u.Telegram.ID > 0
 }
 
+// WalletKind is "telegram" for a Telegram user's wallet and "web" for one made
+// in the app.
+func WalletKind(u *lnbits.User) string {
+	if HasTelegram(u) {
+		return "telegram"
+	}
+	return "web"
+}
+
 // TelegramIDOf is u's Telegram ID, or 0 for a wallet without Telegram.
 func TelegramIDOf(u *lnbits.User) int64 {
 	if !HasTelegram(u) {

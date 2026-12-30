@@ -33,9 +33,10 @@ import (
 // job never credits a wallet. It only asks lnbits, and acts on lnbits' answer:
 //
 //   - failed:  lnbits has already returned the sats. Refresh the cached
-//     balance, tell the user once (unless the pay request errored, in which
-//     case the command already said it failed), forget the payment.
-//   - settled: forget it. If the user was told it was still on its way, tell
+//     balance, tell the user once (unless the pay request errored and the
+//     command said it failed rather than on its way), forget the payment.
+//   - settled: forget it. If the user was told it was still on its way, or
+//     its pay request errored (so the command may have said it failed), tell
 //     them it was delivered.
 //   - pending for paymentStillPendingAfter after the user was told it was on
 //     its way: tell them once that it is still being delivered.
@@ -356,7 +357,7 @@ func (r *paymentReconciler) pass(ctx context.Context) reconcileResult {
 			}
 		case s.State == lnbits.PaymentStateSettled:
 			claimed := false
-			if p.ToldPending {
+			if p.ToldPending || p.PayErrored {
 				if claimed, err = r.claim(p, paymentEventDelivered); err != nil {
 					res.Pending++ // try again next pass rather than lose the notice
 					continue
@@ -365,7 +366,7 @@ func (r *paymentReconciler) pass(ctx context.Context) reconcileResult {
 			r.Resolved(p.WalletID, p.PaymentHash)
 			res.Settled++
 			if p.PayErrored {
-				log.Warnf("[payment reconcile] payment %s of wallet %s settled although its pay request errored", p.PaymentHash, p.WalletID)
+				log.Warnf("[payment reconcile] payment %s of wallet %s settled although its pay request errored; telling the user", p.PaymentHash, p.WalletID)
 			}
 			if claimed {
 				r.tell(u, p, paymentEventDelivered)
@@ -513,7 +514,7 @@ func paymentAmount(amountMsat int64) string {
 func paymentEventMessage(p PaymentWatch, e paymentEvent) string {
 	switch e {
 	case paymentEventReturned:
-		if p.PayErrored {
+		if p.PayErrored && !p.ToldPending {
 			return ""
 		}
 		return fmt.Sprintf("↩️ %s didn't go through. The sats are back in your balance.", paymentAmount(p.AmountMsat))

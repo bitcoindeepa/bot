@@ -1,6 +1,7 @@
 package telegram
 
 import (
+	stderrors "errors"
 	"fmt"
 	"regexp"
 	"time"
@@ -125,12 +126,38 @@ func (bot *TipBot) approveAPITransactionHandler(ctx intercept.Context) (intercep
 		return ctx, nil
 	}
 
+	// Until the payment starts nothing was sent, so on a failure the buttons
+	// stay: the operator can approve again, or cancel.
+	retryMarkup := apiApprovalMarkup("✅ Approve & Send", approvalData.ID)
+
 	// Get recipient user
 	toUser, err := ApprovalRecipient(approvalData.ToAccountID, approvalData.ToUsername, *bot)
 	if err != nil {
 		log.Errorf("[approveAPITransactionHandler] Could not find recipient user %s: %v", approvalData.ToUsername, err)
-		bot.tryEditMessage(ctx.Callback().Message, "❌ Approval failed: recipient not found", &tb.ReplyMarkup{})
+		bot.tryEditMessage(ctx.Callback().Message, "❌ Approval failed: recipient not found. Nothing was sent.", retryMarkup)
 		return ctx, err
+	}
+	if Banned(from) || Banned(toUser) {
+		log.Warnf("[approveAPITransactionHandler] %s or %s is banned; not paying %s", UserLabel(from), UserLabel(toUser), approvalData.TransactionID)
+		bot.tryEditMessage(ctx.Callback().Message, "❌ Approval failed: this account cannot use the wallet. Nothing was sent.", retryMarkup)
+		return ctx, errors.Create(errors.UnknownError)
+	}
+	// The same memo may have been paid since this request was made.
+	if approvalData.Memo != "" {
+		state, hash, err := bot.FindAPISend(from, approvalData.Memo)
+		if err != nil || state == SendUnresolved {
+			log.Errorf("[approveAPITransactionHandler] Could not rule out an earlier transfer (%s) with the memo of %s: %v", hash, approvalData.TransactionID, err)
+			bot.tryEditMessage(ctx.Callback().Message, "⏳ An earlier payment with this memo may have gone through, so nothing was sent now.\n\nPress Approve to check again in a few minutes, or Cancel.", retryMarkup)
+			return ctx, errors.Create(errors.UnknownError)
+		}
+		if state == SendCompleted {
+			log.Warnf("[approveAPITransactionHandler] The memo of %s was already paid (%s); not paying again", approvalData.TransactionID, hash)
+			approvalData.Inactivate(approvalData, bot.Bunt)
+			setPendingTxPaymentHash(approvalData.TransactionID, hash)
+			setPendingTxStatus(approvalData.TransactionID, storage.TxStatusExecuted, ctx.Callback().Sender.Username)
+			bot.tryEditMessage(ctx.Callback().Message, "✅ A payment with this memo was already made. It was not sent again.", &tb.ReplyMarkup{})
+			return ctx, nil
+		}
 	}
 
 	// Check sender's balance again and reserve it until the transfer is done.
@@ -140,7 +167,7 @@ func (bot *TipBot) approveAPITransactionHandler(ctx intercept.Context) (intercep
 	reservation, balance, err := bot.ReserveBalance(from, approvalData.Amount)
 	if err != nil {
 		log.Errorf("[approveAPITransactionHandler] Could not check sender balance: %v", err)
-		bot.tryEditMessage(ctx.Callback().Message, "❌ Approval failed: could not check balance", &tb.ReplyMarkup{})
+		bot.tryEditMessage(ctx.Callback().Message, "❌ Could not check your balance. Nothing was sent.\n\nPress Approve to try again, or Cancel.", retryMarkup)
 		return ctx, err
 	}
 	if reservation != nil {
@@ -149,21 +176,39 @@ func (bot *TipBot) approveAPITransactionHandler(ctx intercept.Context) (intercep
 
 	if reservation == nil {
 		log.Warnf("[approveAPITransactionHandler] Insufficient balance: %d < %d", balance, approvalData.Amount)
-		bot.tryEditMessage(ctx.Callback().Message, fmt.Sprintf("❌ Insufficient balance: %s available, %s required", utils.FormatSats(balance), utils.FormatSats(approvalData.Amount)), &tb.ReplyMarkup{})
+		bot.tryEditMessage(ctx.Callback().Message, fmt.Sprintf("❌ Insufficient balance: %s available, %s required. Nothing was sent.\n\nTop up and press Approve again, or Cancel.", utils.FormatSats(balance), utils.FormatSats(approvalData.Amount)), retryMarkup)
 		return ctx, errors.Create(errors.UnknownError)
 	}
 
 	// Create transaction memo
 	fromUserStr := GetUserStr(from.Telegram)
 	toUserStr := UserLabel(toUser)
-	transactionMemo := fmt.Sprintf("💸 API Send from %s to %s (Approved).", fromUserStr, toUserStr)
-	if approvalData.Memo != "" {
-		transactionMemo += fmt.Sprintf(" Memo: %s", approvalData.Memo)
-	}
+	transactionMemo := APISendMemo(fromUserStr, toUserStr, approvalData.Memo, true)
 
 	// Create and execute transaction
 	t := NewTransaction(bot, from, toUser, approvalData.Amount, TransactionType("api_send_approved"))
 	t.Memo = transactionMemo
+
+	// From here the sats may move whatever happens next, so the approval is
+	// spent first. If that can't be stored, a restart would make it usable
+	// again: don't pay.
+	approver := ctx.Callback().Sender.Username
+	if err := approvalData.Inactivate(approvalData, bot.Bunt); err != nil {
+		log.Errorf("[approveAPITransactionHandler] Could not close approval %s: %v", approvalData.ID, err)
+		approvalData.Active = true
+		bot.tryEditMessage(ctx.Callback().Message, "❌ Something went wrong. Nothing was sent.\n\nPress Approve to try again, or Cancel.", retryMarkup)
+		return ctx, err
+	}
+	setPendingTxStatus(approvalData.TransactionID, storage.TxStatusApproved, approver)
+	// Record the transfer's hash before it is paid, so /api/v1/send/status can
+	// find out the outcome even if the bot stops while paying.
+	t.OnInvoice = func(inv lnbits.Invoice) error {
+		if err := setPendingTxPaymentHash(approvalData.TransactionID, inv.PaymentHash); err != nil {
+			return err
+		}
+		setPendingTxStatus(approvalData.TransactionID, storage.TxStatusInFlight, approver)
+		return nil
+	}
 
 	success, err := t.Send()
 	if !success || err != nil {
@@ -171,22 +216,20 @@ func (bot *TipBot) approveAPITransactionHandler(ctx intercept.Context) (intercep
 		if bot.ErrorLogger != nil {
 			bot.ErrorLogger.LogTransactionError(err, "api_send_approved", approvalData.Amount, from.Telegram, toUser.Telegram)
 		}
-		bot.tryEditMessage(ctx.Callback().Message, "❌ Payment execution failed", &tb.ReplyMarkup{})
+		if stderrors.Is(err, ErrSendUnresolved) {
+			// Stays in_flight; the status endpoint resolves it.
+			bot.tryEditMessage(ctx.Callback().Message, fmt.Sprintf("⏳ The payment of %s was started, but its result is not known yet. It will not be sent twice.", thirdparty.FormatSatsWithLKR(approvalData.Amount)), &tb.ReplyMarkup{})
+			return ctx, errors.Create(errors.UnknownError)
+		}
+		// Nothing was sent: open the request again for the rest of its window.
+		approvalData.Active = true
+		setPendingTxStatus(approvalData.TransactionID, storage.TxStatusPending, "")
+		bot.tryEditMessage(ctx.Callback().Message, "❌ The payment failed. Nothing was sent.\n\nPress Approve to try again, or Cancel.", retryMarkup)
 		return ctx, errors.Create(errors.UnknownError)
 	}
 
-	approvalData.Inactivate(approvalData, bot.Bunt)
-
-	// Record the transfer's hash first (the status update below reloads and
-	// saves the same record), so /api/v1/send/status returns it with executed.
-	if storage.SetPendingTxPaymentHashFn != nil {
-		storage.SetPendingTxPaymentHashFn(approvalData.TransactionID, t.Invoice.PaymentHash)
-	}
-
 	// Update the PendingTransaction status so /api/v1/send/status reflects the real outcome.
-	if storage.UpdatePendingTxStatusFn != nil {
-		storage.UpdatePendingTxStatusFn(approvalData.TransactionID, storage.TxStatusExecuted, ctx.Callback().Sender.Username)
-	}
+	setPendingTxStatus(approvalData.TransactionID, storage.TxStatusExecuted, approver)
 
 	log.Infof("[💸 api_send_approved] Send from %s to %s (%s).", fromUserStr, toUserStr, thirdparty.FormatSatsWithLKR(approvalData.Amount))
 
@@ -236,6 +279,12 @@ func (bot *TipBot) cancelAPITransactionHandler(ctx intercept.Context) (intercept
 		return ctx, errors.Create(errors.UnknownError)
 	}
 
+	// A leftover button must not report a payment that was started as rejected.
+	if !approvalData.Active {
+		log.Warnf("[cancelAPITransactionHandler] approval %s not active anymore", approvalData.ID)
+		return ctx, errors.Create(errors.NotActiveError)
+	}
+
 	// Delete and send cancellation message (same as cancel send)
 	bot.tryDeleteMessage(c)
 	bot.trySendMessage(c.Message.Chat, i18n.Translate(approvalData.LanguageCode, "sendCancelledMessage"))
@@ -256,6 +305,14 @@ func setPendingTxStatus(transactionID, status, actor string) {
 	if storage.UpdatePendingTxStatusFn != nil {
 		storage.UpdatePendingTxStatusFn(transactionID, status, actor)
 	}
+}
+
+// setPendingTxPaymentHash records the hash of an approved internal transfer.
+func setPendingTxPaymentHash(transactionID, paymentHash string) error {
+	if storage.SetPendingTxPaymentHashFn == nil {
+		return nil
+	}
+	return storage.SetPendingTxPaymentHashFn(transactionID, paymentHash)
 }
 
 // executeApprovedInvoicePayment pays an approved bolt11 invoice externally via lnbits.

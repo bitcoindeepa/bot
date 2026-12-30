@@ -1,11 +1,13 @@
 package admin
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 
 	"github.com/LightningTipBot/LightningTipBot/internal"
 	"github.com/LightningTipBot/LightningTipBot/internal/api"
+	"github.com/LightningTipBot/LightningTipBot/internal/lnbits"
 	"github.com/LightningTipBot/LightningTipBot/internal/netutil"
 	"github.com/LightningTipBot/LightningTipBot/internal/telegram"
 	"github.com/LightningTipBot/LightningTipBot/internal/thirdparty"
@@ -58,6 +60,12 @@ func (s Service) ApprovePendingTransaction(w http.ResponseWriter, r *http.Reques
 
 	// Execute the transaction
 	err = s.executePendingTransaction(pendingTx)
+	if errors.Is(err, telegram.ErrSendUnresolved) {
+		log.Warnf("[ADMIN] Transaction %s was started but its result is not known yet: %v", transactionID, err)
+		w.WriteHeader(http.StatusAccepted)
+		w.Write([]byte(fmt.Sprintf("Transaction %s approved; the payment was started but its result is not known yet. It will not be sent twice; check /api/v1/send/status.", transactionID)))
+		return
+	}
 	if err != nil {
 		log.Errorf("[ADMIN] Failed to execute approved transaction %s: %v", transactionID, err)
 		http.Error(w, fmt.Sprintf("Transaction approved but execution failed: %v", err), http.StatusInternalServerError)
@@ -159,14 +167,29 @@ func (s Service) executePendingTransaction(pendingTx *api.PendingTransaction) er
 	// Create and execute transaction
 	t := telegram.NewTransaction(s.bot, fromUser, toUser, pendingTx.Amount, telegram.TransactionType("api_send_admin_approved"))
 	t.Memo = transactionMemo
+	// Record the hash before paying, so /api/v1/send/status can look the
+	// payment up even if the bot stops while paying or the answer is lost.
+	// If it can't be stored, nothing is paid.
+	t.OnInvoice = func(inv lnbits.Invoice) error {
+		pendingTx.PaymentHash = inv.PaymentHash
+		pendingTx.Status = api.StatusInFlight
+		return pendingTx.SaveToDB(s.bot)
+	}
 
 	success, err := t.Send()
+	if errors.Is(err, telegram.ErrSendUnresolved) {
+		// It may have gone through: stays in flight, and the status
+		// endpoint finds out the outcome.
+		return fmt.Errorf("transaction execution unresolved: %w", err)
+	}
 	if !success || err != nil {
+		// Nothing was sent.
+		pendingTx.Status = api.StatusFailed
+		if serr := pendingTx.SaveToDB(s.bot); serr != nil {
+			log.Warnf("[ADMIN] Failed to save failed transaction state: %v", serr)
+		}
 		return fmt.Errorf("transaction execution failed: %v", err)
 	}
-	// So /api/v1/send/status returns the transfer's hash (the same as its
-	// /usertransactions row) with executed
-	pendingTx.PaymentHash = t.Invoice.PaymentHash
 
 	// Mark as executed
 	err = pendingTx.Execute()

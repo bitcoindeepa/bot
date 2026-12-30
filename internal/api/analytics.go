@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/LightningTipBot/LightningTipBot/internal/database"
 	"github.com/LightningTipBot/LightningTipBot/internal/lnbits"
 	"github.com/LightningTipBot/LightningTipBot/internal/telegram"
 	"github.com/gorilla/mux"
@@ -29,31 +30,31 @@ const (
 
 // TransactionAnalyticsResponse represents the analytics data response
 type TransactionAnalyticsResponse struct {
-	Status           string                      `json:"status"`
-	ExternalPayments []ExternalPaymentData       `json:"external_payments,omitempty"`
-	InternalTxs      []InternalTransactionData   `json:"internal_transactions,omitempty"`
-	Summary          TransactionSummary          `json:"summary"`
-	Filters          map[string]string           `json:"filters_applied"`
+	Status           string                    `json:"status"`
+	ExternalPayments []ExternalPaymentData     `json:"external_payments,omitempty"`
+	InternalTxs      []InternalTransactionData `json:"internal_transactions,omitempty"`
+	Summary          TransactionSummary        `json:"summary"`
+	Filters          map[string]string         `json:"filters_applied"`
 }
 
 // ExternalPaymentData represents external LNbits payment data
 type ExternalPaymentData struct {
-	UserID        int64  `json:"user_id"`    // 0 for a wallet without Telegram
-	AccountID     string `json:"account_id"` // set for every wallet
-	Username      string `json:"username"`
-	CheckingID    string `json:"checking_id"`
-	Pending       bool   `json:"pending"`
-	Amount        int64  `json:"amount_msats"`
-	AmountSats    int64  `json:"amount_sats"`
-	Fee           int64  `json:"fee_msats"`
-	FeeSats       int64  `json:"fee_sats"`
-	Memo          string `json:"memo"`
-	Time          int    `json:"time"`
-	Timestamp     string `json:"timestamp"`
-	PaymentType   string `json:"payment_type"` // "incoming" or "outgoing"
-	Bolt11        string `json:"bolt11,omitempty"`
-	PaymentHash   string `json:"payment_hash"`
-	WalletID      string `json:"wallet_id"`
+	UserID      int64  `json:"user_id"`    // 0 for a wallet without Telegram
+	AccountID   string `json:"account_id"` // set for every wallet
+	Username    string `json:"username"`
+	CheckingID  string `json:"checking_id"`
+	Pending     bool   `json:"pending"`
+	Amount      int64  `json:"amount_msats"`
+	AmountSats  int64  `json:"amount_sats"`
+	Fee         int64  `json:"fee_msats"`
+	FeeSats     int64  `json:"fee_sats"`
+	Memo        string `json:"memo"`
+	Time        int    `json:"time"`
+	Timestamp   string `json:"timestamp"`
+	PaymentType string `json:"payment_type"` // "incoming" or "outgoing"
+	Bolt11      string `json:"bolt11,omitempty"`
+	PaymentHash string `json:"payment_hash"`
+	WalletID    string `json:"wallet_id"`
 }
 
 // InternalTransactionData represents internal bot transactions
@@ -76,12 +77,12 @@ type InternalTransactionData struct {
 
 // TransactionSummary provides aggregate statistics
 type TransactionSummary struct {
-	TotalExternalCount    int   `json:"total_external_count"`
-	TotalInternalCount    int   `json:"total_internal_count"`
-	ExternalIncoming      int64 `json:"external_incoming_sats"`
-	ExternalOutgoing      int64 `json:"external_outgoing_sats"`
-	InternalVolume        int64 `json:"internal_volume_sats"`
-	UniqueUsers           int   `json:"unique_users"`
+	TotalExternalCount int   `json:"total_external_count"`
+	TotalInternalCount int   `json:"total_internal_count"`
+	ExternalIncoming   int64 `json:"external_incoming_sats"`
+	ExternalOutgoing   int64 `json:"external_outgoing_sats"`
+	InternalVolume     int64 `json:"internal_volume_sats"`
+	UniqueUsers        int   `json:"unique_users"`
 }
 
 // GetTransactionAnalytics retrieves transaction data for analytics
@@ -102,7 +103,7 @@ func (s Service) GetTransactionAnalytics(w http.ResponseWriter, r *http.Request)
 	params := r.URL.Query()
 
 	userIDStr := params.Get("user_id")
-	username := params.Get("username")
+	username := strings.TrimPrefix(params.Get("username"), "@")
 	startDateStr := params.Get("start_date")
 	endDateStr := params.Get("end_date")
 	paymentTypeFilter := params.Get("payment_type")
@@ -182,8 +183,9 @@ func (s Service) GetTransactionAnalytics(w http.ResponseWriter, r *http.Request)
 
 	// Find target user(s)
 	if userIDStr != "" {
+		// 0 is every wallet without Telegram, not one user
 		userID, err := strconv.ParseInt(userIDStr, 10, 64)
-		if err != nil {
+		if err != nil || userID <= 0 {
 			RespondError(w, "Invalid user_id")
 			return
 		}
@@ -196,8 +198,8 @@ func (s Service) GetTransactionAnalytics(w http.ResponseWriter, r *http.Request)
 		targetUsers = append(targetUsers, user)
 	} else if username != "" {
 		user := &lnbits.User{}
-		tx := s.Bot.DB.Users.Where("telegram_username = ?", username).First(user)
-		if tx.Error != nil {
+		tx, err := database.FirstByUsername(s.Bot.DB.Users, username, user)
+		if err != nil || tx.Error != nil {
 			RespondError(w, "User not found")
 			return
 		}
@@ -305,7 +307,10 @@ func (s Service) GetTransactionAnalytics(w http.ResponseWriter, r *http.Request)
 			userID, _ := strconv.ParseInt(userIDStr, 10, 64)
 			dbQuery = dbQuery.Where("from_id = ? OR to_id = ?", userID, userID)
 		} else if username != "" {
-			dbQuery = dbQuery.Where("from_user = ? OR to_user = ?", username, username)
+			// By ID, so transfers from before a rename count and those of a former
+			// owner of the name don't.
+			id := telegram.TelegramIDOf(targetUsers[0])
+			dbQuery = dbQuery.Where("from_id = ? OR to_id = ?", id, id)
 		}
 
 		if !startDate.IsZero() {
@@ -398,8 +403,9 @@ func (s Service) GetUserTransactionHistory(w http.ResponseWriter, r *http.Reques
 		offset = maxAnalyticsOffset
 	}
 
+	// 0 is every wallet without Telegram, not one user
 	userID, err := strconv.ParseInt(userIDStr, 10, 64)
-	if err != nil {
+	if err != nil || userID <= 0 {
 		RespondError(w, "Invalid user_id")
 		return
 	}

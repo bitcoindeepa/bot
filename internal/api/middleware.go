@@ -20,8 +20,9 @@ import (
 func LoggingMiddleware(prefix string, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		log.Tracef("[%s] %s %s", prefix, r.Method, r.URL.Path)
-		log.Tracef("[%s]\n%s", prefix, dump(r))
-		r.BasicAuth()
+		if log.IsLevelEnabled(log.TraceLevel) {
+			log.Tracef("[%s]\n%s", prefix, dump(r))
+		}
 		next.ServeHTTP(w, r)
 	}
 }
@@ -120,8 +121,20 @@ func parseAuth(authType AuthType, auth string) (username, password string, ok bo
 
 }
 
+// secretHeaders hold credentials, so dump leaves their values out.
+var secretHeaders = []string{"Authorization", "X-Api-Key", "Cookie", InitDataHeader, IDTokenHeader}
+
+// dump is the request's first line and headers for the trace log. Never the
+// body: nothing has checked the caller yet, so it could be endless.
 func dump(r *http.Request) string {
-	x, err := httputil.DumpRequest(r, true)
+	c := *r
+	c.Header = r.Header.Clone()
+	for _, h := range secretHeaders {
+		if c.Header.Get(h) != "" {
+			c.Header.Set(h, "[hidden]")
+		}
+	}
+	x, err := httputil.DumpRequest(&c, false)
 	if err != nil {
 		return ""
 	}
@@ -177,4 +190,3 @@ func (s *signatureSet) claim(sig string, ttl time.Duration) bool {
 	s.seen[sig] = now.Add(ttl)
 	return true
 }
-
