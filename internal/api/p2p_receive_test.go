@@ -13,6 +13,8 @@ import (
 
 	"github.com/LightningTipBot/LightningTipBot/internal"
 	"github.com/LightningTipBot/LightningTipBot/internal/lnbits"
+	"github.com/LightningTipBot/LightningTipBot/internal/storage"
+	"github.com/LightningTipBot/LightningTipBot/internal/telegram"
 	"github.com/gorilla/mux"
 )
 
@@ -28,7 +30,8 @@ func receiveTestSetup(t *testing.T) (*P2PService, *lnbits.User) {
 		internal.Configuration.API.P2P = saved
 		createReceiveInvoice, lookupReceivePayment = savedCreate, savedLookup
 	})
-	p := &P2PService{receiveRate: newRateLimiter(1000, time.Minute), pollRate: newRateLimiter(1000, time.Minute)}
+	p := &P2PService{receiveRate: newRateLimiter(1000, time.Minute), pollRate: newRateLimiter(1000, time.Minute),
+		Bot: &telegram.TipBot{Bunt: storage.NewBunt(":memory:")}}
 	return p, &lnbits.User{ID: "u1", Wallet: &lnbits.Wallet{ID: "w1", Inkey: "in1"}}
 }
 
@@ -174,19 +177,155 @@ func TestReceiveInvoiceStatusHandler(t *testing.T) {
 		t.Fatalf("got %d %+v (asked with %q)", w.Code, resp, askedWallet.Inkey)
 	}
 
+	other := strings.Repeat("cd", 32)
 	lookupReceivePayment = func(*P2PService, lnbits.Wallet, string) (lnbits.LNbitsPayment, error) {
 		return lnbits.LNbitsPayment{Paid: true}, nil // lnbits' answer when the key doesn't own it
 	}
-	if w := receiveCall(p, user, http.MethodGet, "/", "", map[string]string{"payment_hash": hash}, status); w.Code != http.StatusNotFound {
+	if w := receiveCall(p, user, http.MethodGet, "/", "", map[string]string{"payment_hash": other}, status); w.Code != http.StatusNotFound {
 		t.Fatalf("someone else's invoice: got %d", w.Code)
 	}
 	if w := receiveCall(p, user, http.MethodGet, "/", "", map[string]string{"payment_hash": "nothex"}, status); w.Code != http.StatusNotFound {
 		t.Fatalf("malformed hash: got %d", w.Code)
 	}
-	lookupReceivePayment = func(*P2PService, lnbits.Wallet, string) (lnbits.LNbitsPayment, error) {
-		return lnbits.LNbitsPayment{}, errors.New("connection refused")
+}
+
+// An invoice the bot didn't make (no record): only lnbits' own "Payment does
+// not exist" is a 404; a hiccup is 503, never "not found".
+func TestReceiveStatusUnknownInvoiceErrors(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"lnbits: payment does not exist", lnbits.Error{StatusCode: 404, Detail: "Payment does not exist."}, http.StatusNotFound},
+		{"railway: application not found", lnbits.Error{StatusCode: 404, Message: "Application not found"}, http.StatusServiceUnavailable},
+		{"429 rate limited", lnbits.Error{StatusCode: 429, Detail: "Too many requests"}, http.StatusServiceUnavailable},
+		{"401", lnbits.Error{StatusCode: 401, Detail: "Invalid key"}, http.StatusServiceUnavailable},
+		{"connection refused", errors.New("connection refused"), http.StatusServiceUnavailable},
+		{"budget spent", lnbits.ErrLookupBudgetSpent, http.StatusServiceUnavailable},
 	}
-	if w := receiveCall(p, user, http.MethodGet, "/", "", map[string]string{"payment_hash": hash}, status); w.Code != http.StatusServiceUnavailable {
-		t.Fatalf("lnbits down: got %d", w.Code)
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			p, user := receiveTestSetup(t)
+			lookupReceivePayment = func(*P2PService, lnbits.Wallet, string) (lnbits.LNbitsPayment, error) {
+				return lnbits.LNbitsPayment{}, c.err
+			}
+			if w := receiveCall(p, user, http.MethodGet, "/", "", map[string]string{"payment_hash": strings.Repeat("ab", 32)}, status); w.Code != c.want {
+				t.Fatalf("got %d, want %d: %s", w.Code, c.want, w.Body)
+			}
+		})
+	}
+}
+
+// An invoice made here: polls are answered from its record, lnbits is asked at
+// most every receiveRecheckEvery, the webhook marks it paid, final answers are
+// never looked up again, and an lnbits hiccup still answers "pending".
+func TestReceiveStatusFromRecord(t *testing.T) {
+	p, user := receiveTestSetup(t)
+	hash := strings.Repeat("ab", 32)
+	createReceiveInvoice = func(*P2PService, lnbits.Wallet, lnbits.InvoiceParams) (lnbits.Invoice, error) {
+		return lnbits.Invoice{PaymentHash: hash, PaymentRequest: receiveTestBolt11}, nil
+	}
+	if w := receiveCall(p, user, http.MethodPost, "/", `{"amount":2100}`, nil, create); w.Code != http.StatusOK {
+		t.Fatalf("create: %d %s", w.Code, w.Body)
+	}
+	lookups := 0
+	var lookupErr error
+	lookupReceivePayment = func(_ *P2PService, w lnbits.Wallet, h string) (lnbits.LNbitsPayment, error) {
+		lookups++
+		if lookupErr != nil {
+			return lnbits.LNbitsPayment{}, lookupErr
+		}
+		return lnbits.LNbitsPayment{Details: lnbits.Payment{WalletID: w.ID, PaymentHash: h, Amount: 2100000, Status: "pending"}}, nil
+	}
+	// The test vector expired in 2017: give the record a future expiry.
+	rec := &receiveRecord{PaymentHash: hash}
+	if err := p.Bot.Bunt.Get(rec); err != nil || rec.WalletID != "w1" || rec.Amount != 2100 {
+		t.Fatalf("record %+v err %v", rec, err)
+	}
+	now := time.Now()
+	rec.ExpiresAt = now.Add(time.Hour)
+	p.saveReceiveRecord(rec)
+
+	for i := 0; i < 5; i++ {
+		resp, code := p.receiveStatusFor(user.Wallet, hash, now)
+		if code != http.StatusOK || resp.Status != "pending" || resp.Amount != 2100 {
+			t.Fatalf("poll %d: %d %+v", i, code, resp)
+		}
+	}
+	if lookups != 0 {
+		t.Fatalf("polls right after create asked lnbits %d times", lookups)
+	}
+
+	// Recheck due, lnbits rate limited / Railway 404 / budget spent: still pending, not 404/503.
+	later := now.Add(receiveRecheckEvery + time.Second)
+	for _, e := range []error{lnbits.Error{StatusCode: 429}, lnbits.Error{StatusCode: 404, Message: "Application not found"}, lnbits.ErrLookupBudgetSpent} {
+		lookupErr = e
+		if resp, code := p.receiveStatusFor(user.Wallet, hash, later); code != http.StatusOK || resp.Status != "pending" {
+			t.Fatalf("lnbits %v: %d %+v", e, code, resp)
+		}
+	}
+	lookupErr = nil
+	if _, code := p.receiveStatusFor(user.Wallet, hash, later); code != http.StatusOK || lookups != 4 {
+		t.Fatalf("recheck: code %d lookups %d", code, lookups)
+	}
+	// Checked just now: next poll needs no lookup.
+	p.receiveStatusFor(user.Wallet, hash, later.Add(time.Second))
+	if lookups != 4 {
+		t.Fatalf("poll right after a recheck asked lnbits (%d)", lookups)
+	}
+
+	// Another wallet: 404 without asking lnbits.
+	if _, code := p.receiveStatusFor(&lnbits.Wallet{ID: "w2", Inkey: "in2"}, hash, later); code != http.StatusNotFound || lookups != 4 {
+		t.Fatalf("other wallet: %d (lookups %d)", code, lookups)
+	}
+
+	// The webhook verified it: paid, no lookup, and final from then on.
+	p.Bot.Bunt.ClaimOnce(internal.WebhookProcessedKey(hash), time.Hour)
+	for i := 0; i < 3; i++ {
+		if resp, code := p.receiveStatusFor(user.Wallet, hash, later.Add(time.Hour*2)); code != http.StatusOK || resp.Status != "paid" {
+			t.Fatalf("after webhook: %d %+v", code, resp)
+		}
+	}
+	if lookups != 4 {
+		t.Fatalf("paid invoice was looked up (%d)", lookups)
+	}
+}
+
+func TestReceiveStatusExpiresWithoutLNbits(t *testing.T) {
+	p, user := receiveTestSetup(t)
+	hash := strings.Repeat("ef", 32)
+	now := time.Now()
+	p.saveReceiveRecord(&receiveRecord{PaymentHash: hash, WalletID: "w1", Amount: 10, ExpiresAt: now.Add(-time.Minute), Status: "pending", CheckedAt: now.Add(-time.Hour)})
+	lookups := 0
+	lookupReceivePayment = func(*P2PService, lnbits.Wallet, string) (lnbits.LNbitsPayment, error) {
+		lookups++
+		return lnbits.LNbitsPayment{}, lnbits.ErrLookupBudgetSpent
+	}
+	for i := 0; i < 3; i++ {
+		if resp, code := p.receiveStatusFor(user.Wallet, hash, now); code != http.StatusOK || resp.Status != "expired" {
+			t.Fatalf("poll %d: %d %+v", i, code, resp)
+		}
+	}
+	if lookups != 1 {
+		t.Fatalf("expired invoice looked up %d times", lookups)
+	}
+}
+
+func TestCreateReceiveInvoiceMemoBytes(t *testing.T) {
+	p, user := receiveTestSetup(t)
+	internal.Configuration.API.P2P.MaxMemoLength = 280
+	called := false
+	createReceiveInvoice = func(*P2PService, lnbits.Wallet, lnbits.InvoiceParams) (lnbits.Invoice, error) {
+		called = true
+		return lnbits.Invoice{PaymentHash: strings.Repeat("ab", 32), PaymentRequest: receiveTestBolt11}, nil
+	}
+	sinhala := strings.Repeat("අ", 250) // 250 letters, 750 bytes: over bolt11's 639
+	w := receiveCall(p, user, http.MethodPost, "/", `{"amount":10,"memo":"`+sinhala+`"}`, nil, create)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "memo_too_long") || called {
+		t.Fatalf("long Sinhala memo: %d %s (lnbits called %v)", w.Code, w.Body, called)
+	}
+	if w := receiveCall(p, user, http.MethodPost, "/", `{"amount":10,"memo":"`+strings.Repeat("අ", 200)+`"}`, nil, create); w.Code != http.StatusOK {
+		t.Fatalf("600-byte Sinhala memo: %d %s", w.Code, w.Body)
 	}
 }

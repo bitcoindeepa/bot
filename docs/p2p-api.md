@@ -265,7 +265,8 @@ needed.
   "expires_at": "2026-12-31T10:00:00Z" }
 ```
 `amount` is whole sats, 1 to `max_amount`; `memo` at most `max_memo_length`
-characters. 10 invoices per minute per wallet. When it is paid, lnbits calls
+characters and 639 bytes (what a bolt11 description holds: about 210 Sinhala
+or Tamil letters). 10 invoices per minute per wallet. When it is paid, lnbits calls
 the bot's webhook as for any invoice: the bot checks the payment with lnbits,
 counts it once and messages a Telegram member. `503` `invoice_unavailable`
 when lnbits can't make one.
@@ -279,8 +280,13 @@ lnbits is asked with your wallet's key). Polls share the 30 per minute of
   "expires_at": "2026-12-31T10:00:00Z" }
 ```
 `status` is `pending`, `paid` (lnbits says it settled) or `expired` (past its
-expiry unpaid, or failed). `503` `status_unavailable` when lnbits doesn't
-answer.
+expiry unpaid, or failed). Poll every 2–3 seconds while the QR is shown: the
+bot answers from what it knows about invoices it made (the webhook marks them
+paid) and asks lnbits at most every 15 seconds per invoice, from its own share
+of the lnbits budget, and never again once `paid` or `expired`. An lnbits
+hiccup on one of those answers `pending`, never `404`. For an invoice the bot
+didn't make, `404` only when lnbits says it doesn't exist; `503`
+`status_unavailable` when lnbits can't be asked right now.
 
 ### `GET /transfers/{id}`
 Current state of one of **your** transfers (others get `404`). Poll it every
