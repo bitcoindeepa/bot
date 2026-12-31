@@ -9,16 +9,33 @@ import (
 	"github.com/LightningTipBot/LightningTipBot/internal/lnbits"
 )
 
-var markdownV2Escapes = []string{"_", "[", "]", "(", ")", "~", "`", ">", "#", "+", "-", "=", "|", "{", "}", ".", "!"}
+var markdownV2Replacer = strings.NewReplacer(
+	"\\", "\\\\",
+	"_", "\\_",
+	"*", "\\*",
+	"[", "\\[",
+	"]", "\\]",
+	"(", "\\(",
+	")", "\\)",
+	"~", "\\~",
+	"`", "\\`",
+	">", "\\>",
+	"#", "\\#",
+	"+", "\\+",
+	"-", "\\-",
+	"=", "\\=",
+	"|", "\\|",
+	"{", "\\{",
+	"}", "\\}",
+	".", "\\.",
+	"!", "\\!",
+)
+
 var markdownEscapes = []string{"_", "*", "`", "["}
 
+// MarkdownV2Escape escapes plain text for Telegram MarkdownV2 messages.
 func MarkdownV2Escape(s string) string {
-	for _, esc := range markdownV2Escapes {
-		if strings.Contains(s, esc) {
-			s = strings.Replace(s, esc, fmt.Sprintf("\\%s", esc), -1)
-		}
-	}
-	return s
+	return markdownV2Replacer.Replace(s)
 }
 
 func MarkdownEscape(s string) string {
