@@ -178,6 +178,11 @@ func (bot *TipBot) lnurlReceiveHandler(ctx intercept.Context) (intercept.Context
 }
 
 // fiatjaf/go-lnurl 1.8.4 with proxy
+// userURLClient returns the HTTP client for a URL a user supplied: it only
+// reaches public https (or .onion) addresses and caps responses. Tests
+// replace it to talk to a local TLS server.
+var userURLClient = network.GetClientForScheme
+
 func (bot *TipBot) HandleLNURL(rawlnurl string) (string, lnurl.LNURLParams, error) {
 	var err error
 	var rawurl string
@@ -238,7 +243,7 @@ func (bot *TipBot) HandleLNURL(rawlnurl string) (string, lnurl.LNURLParams, erro
 	// 	return rawurl, nil, err
 	// }
 
-	client, err := network.GetClientForScheme(parsed)
+	client, err := userURLClient(parsed)
 	if err != nil {
 		return "", nil, err
 	}
@@ -246,6 +251,7 @@ func (bot *TipBot) HandleLNURL(rawlnurl string) (string, lnurl.LNURLParams, erro
 	if err != nil {
 		return rawurl, nil, err
 	}
+	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
 		return rawurl, nil, fmt.Errorf("HTTP error: %s", resp.Status)
 	}

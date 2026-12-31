@@ -36,8 +36,8 @@ without `can_collect` gets `403 collect_not_allowed`.
 
 ### `POST /api/v1/collect`
 
-The user to charge goes in the **`X-BDB-User: <telegram_id>`** header, not in
-the body. The signed text has its own first line and adds that ID as the
+The user to charge goes in the **`X-BDB-User: <telegram_id>`** header (or their
+account ID, in lower case), not in the body. The signed text has its own first line and adds that ID as the
 seventh line, so it can't be changed in transit:
 
 ```
@@ -47,7 +47,7 @@ POST
                                   (empty query line)
 <TIMESTAMP>
 <NONCE>
-<telegram_id>                     exactly as in X-BDB-User
+<telegram_id or account_id>       exactly as in X-BDB-User
 <hex sha256 of the exact body bytes>
 ```
 

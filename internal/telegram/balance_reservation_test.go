@@ -4,6 +4,9 @@ import (
 	"errors"
 	"sync"
 	"testing"
+
+	"github.com/LightningTipBot/LightningTipBot/internal/lnbits"
+	tb "gopkg.in/lightningtipbot/telebot.v3"
 )
 
 func TestReserveSubtractsInFlightPayments(t *testing.T) {
@@ -72,7 +75,8 @@ func TestReserveConcurrent(t *testing.T) {
 }
 
 func TestReservedBalance(t *testing.T) {
-	const id int64 = 987654321
+	const id = "987654321"
+	user := &lnbits.User{Telegram: &tb.User{ID: 987654321}}
 	// reservationsFor below adds a global entry; remove it so -count=N and
 	// later tests start from no state for this user.
 	t.Cleanup(func() {
@@ -80,7 +84,7 @@ func TestReservedBalance(t *testing.T) {
 		delete(reservations, id)
 		reservationsMu.Unlock()
 	})
-	if got := ReservedBalance(id); got != 0 {
+	if got := ReservedBalance(user); got != 0 {
 		t.Fatalf("unknown user: %d, want 0", got)
 	}
 	reservationsMu.Lock()
@@ -94,11 +98,11 @@ func TestReservedBalance(t *testing.T) {
 	if err != nil || r == nil {
 		t.Fatalf("reserve: %v %v", r, err)
 	}
-	if got := ReservedBalance(id); got != 300 {
+	if got := ReservedBalance(user); got != 300 {
 		t.Fatalf("in flight: %d, want 300", got)
 	}
 	r.Release()
-	if got := ReservedBalance(id); got != 0 {
+	if got := ReservedBalance(user); got != 0 {
 		t.Fatalf("after release: %d, want 0", got)
 	}
 }

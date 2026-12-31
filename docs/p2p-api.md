@@ -56,7 +56,9 @@ Send **exactly one** credential signed by Telegram, **unchanged**:
 
 ### Every other call: `X-BDB-User`
 
-- Header `X-BDB-User: <numeric telegram_id>`, and **no** Telegram credential.
+- Header `X-BDB-User: <numeric telegram_id>` or `X-BDB-User: <account_id>`
+  (lower case; see [dca-backend-integration.md §1.1](dca-backend-integration.md#11-account-ids)),
+  and **no** Telegram credential.
   A call that sends a credential instead gets `401`.
 - **Any user with a bot wallet** can be named. A user with no wallet gets
   `403 sender_not_found`: create it with `POST /api/v1/init`.
@@ -191,6 +193,19 @@ option of Log In with Telegram, or send them to the bot with a Start link.
 
 Limits: 30 new wallets per minute across all users; banned users get `403`.
 
+### `POST /api/v1/wallet`
+Creates the wallet of an account that has no Telegram (a member who signed in
+another way), or returns the one it has. Only there when
+`api.p2p.app_wallets: true`; keep that off in production until the bot checks
+the CeyPass sign-in itself. Signed like every other call, with
+`X-BDB-User: <account ID>` and no body. Same answer as `/api/v1/init`, with
+`telegram_id: 0`, `username: ""`, `created`, and `201`/`200`.
+
+Such a wallet works everywhere else (name it by account ID), but the bot can't
+message its owner: no receipts, and collect requests are paid in the app.
+`400 invalid_account_id` if `X-BDB-User` isn't an account ID; `503
+wallet_unavailable` if LNbits fails.
+
 ### `GET /me`
 ```json
 {
@@ -205,16 +220,17 @@ Limits: 30 new wallets per minute across all users; banned users get `403`.
 Find who you're sending to. Show `name` on the review screen. Users who
 haven't started the bot, or can't receive, all get `404 recipient_not_found`.
 ```json
-{ "to": "@bob" }            // or "bob" or "123456789"
+{ "to": "@bob" }            // or "bob", "123456789" or an account ID
 ```
 ```json
-{ "telegram_id": 222, "username": "bob", "name": "Bob Silva" }
+{ "telegram_id": 222, "account_id": "…", "username": "bob", "name": "Bob Silva" }
 ```
 
 ### `POST /send`
 ```json
 { "to_telegram_id": 222, "amount": 1000, "memo": "lunch", "idempotency_key": "0b9a…uuid" }
 ```
+Or `"to_account_id": "…"` instead of `to_telegram_id` (not both: `400 invalid_recipient`).
 Returns a [transfer](#transfer).
 
 ### `POST /invoice/decode`
@@ -236,6 +252,41 @@ then, returns `202` with status `in_flight`: poll `GET /transfers/{id}`.
 While that transfer is `processing` or `in_flight`, don't start the same
 invoice with a new key: it is refused with "This invoice is already being
 paid." After it ends `failed`, a new key can pay the invoice. The bot never pays an invoice twice.
+
+### `POST /invoice/create`
+An invoice that pays **into** the `X-BDB-User` wallet (any wallet, including
+one without Telegram). Nothing leaves the wallet, so no review screen is
+needed.
+```json
+{ "amount": 21000, "memo": "Coffee" }
+```
+```json
+{ "payment_hash": "…", "invoice": "lnbc…", "amount": 21000, "memo": "Coffee",
+  "expires_at": "2026-12-31T10:00:00Z" }
+```
+`amount` is whole sats, 1 to `max_amount`; `memo` at most `max_memo_length`
+characters and 639 bytes (what a bolt11 description holds: about 210 Sinhala
+or Tamil letters). 10 invoices per minute per wallet. When it is paid, lnbits calls
+the bot's webhook as for any invoice: the bot checks the payment with lnbits,
+counts it once and messages a Telegram member. `503` `invoice_unavailable`
+when lnbits can't make one.
+
+### `GET /invoice/{payment_hash}`
+Whether one of **your** invoices was paid (another wallet's answers `404`;
+lnbits is asked with your wallet's key). Polls share the 30 per minute of
+`/transfers/{id}`.
+```json
+{ "payment_hash": "…", "status": "pending", "amount": 21000,
+  "expires_at": "2026-12-31T10:00:00Z" }
+```
+`status` is `pending`, `paid` (lnbits says it settled) or `expired` (past its
+expiry unpaid, or failed). Poll every 2–3 seconds while the QR is shown: the
+bot answers from what it knows about invoices it made (the webhook marks them
+paid) and asks lnbits at most every 15 seconds per invoice, from its own share
+of the lnbits budget, and never again once `paid` or `expired`. An lnbits
+hiccup on one of those answers `pending`, never `404`. For an invoice the bot
+didn't make, `404` only when lnbits says it doesn't exist; `503`
+`status_unavailable` when lnbits can't be asked right now.
 
 ### `GET /transfers/{id}`
 Current state of one of **your** transfers (others get `404`). Poll it every
@@ -282,11 +333,11 @@ same `payment_hash` as the transfer's row in `/api/v1/usertransactions`.
 | HTTP | `code` |
 |---|---|
 | 400 | `invalid_json`, `invalid_amount`, `amount_too_large`, `memo_too_long`, `invalid_idempotency_key`, `invalid_recipient`, `self_send`, `invalid_invoice`, `amountless_invoice`, `invoice_expired` |
-| 401 | `unauthorized`: on `/api/v1/init`, the Telegram login is missing, invalid, too old or sent twice (Mini App: reopen it; web app: log in again). On other calls, `X-BDB-User` is missing or not a number, or a Telegram credential was sent instead. |
+| 401 | `unauthorized`: on `/api/v1/init`, the Telegram login is missing, invalid, too old or sent twice (Mini App: reopen it; web app: log in again). On other calls, `X-BDB-User` is missing or neither a Telegram ID nor an account ID, or a Telegram credential was sent instead. |
 | 401 | `login_required`: `X-BDB-User` sent to `/api/v1/init`. |
 | 401 | `bad_service_signature`: the DCA backend's P2P signature is missing, wrong, expired or replayed. A server bug, not a user error. |
 | 403 | `forbidden` (caller's IP not in `api.p2p.allowed_networks`), `sender_not_found` (no wallet yet: call `POST /api/v1/init`), `sender_not_allowed` |
-| 503 | `wallet_unavailable` (wallet creation failed; retry) |
+| 503 | `wallet_unavailable` (wallet creation failed; retry), `invoice_unavailable`, `status_unavailable` (lnbits didn't answer; retry) |
 | 404 | `recipient_not_found`, `not_found` |
 | 409 | `idempotency_conflict`, `in_progress` |
 | 429 | `rate_limited` |
@@ -308,5 +359,6 @@ api:
     max_memo_length: 280
     service_public_key: "<base64 Ed25519 P2P public key of the DCA backend>"   # required
     oidc_enabled: true    # accept Log In with Telegram ID tokens from the web app
+    app_wallets: false    # POST /api/v1/wallet: wallets without Telegram
     # oidc_client_id: "1234567890"   # bot ID the web app logs in with; default: this bot
 ```

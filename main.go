@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"net"
 	"net/http"
 	"runtime/debug"
@@ -45,6 +46,8 @@ func main() {
 	bot := telegram.NewBot()
 
 	defer withRecovery(bot.ErrorLogger)
+	// before anything can pay: every outgoing payment is tracked from here on
+	bot.StartPaymentReconcile(context.Background())
 	price.NewPriceWatcher().Start()
 	startApiServer(&bot)
 	bot.Start()
@@ -128,6 +131,9 @@ func startApiServer(bot *telegram.TipBot) {
 	if internal.IsAPIAnalyticsEnabled() {
 		s.AppendRoute(`/api/v1/analytics/transactions`, api.AnalyticsAuthMiddleware(apiService.GetTransactionAnalytics), http.MethodGet)
 		s.AppendRoute(`/api/v1/analytics/user/{user_id}/transactions`, api.AnalyticsAuthMiddleware(apiService.GetUserTransactionHistory), http.MethodGet)
+		s.AppendRoute(`/api/v1/analytics/stats`, api.AnalyticsAuthMiddleware(apiService.GetAnalyticsStats), http.MethodGet)
+		s.AppendRoute(`/api/v1/analytics/users`, api.AnalyticsAuthMiddleware(apiService.ListAnalyticsUsers), http.MethodGet)
+		s.AppendRoute(`/api/v1/analytics/users/{ref}`, api.AnalyticsAuthMiddleware(apiService.GetAnalyticsUser), http.MethodGet)
 		log.Infof("Analytics API endpoints registered with Ed25519 signatures")
 	} else {
 		log.Infof("Analytics API endpoints disabled in configuration")
@@ -174,8 +180,15 @@ func startApiServer(bot *telegram.TipBot) {
 		s.AppendRoute(`/api/v1/p2p/send`, p2p.Auth(p2p.Send), http.MethodPost)
 		s.AppendRoute(`/api/v1/p2p/invoice/decode`, p2p.Auth(p2p.DecodeInvoice), http.MethodPost)
 		s.AppendRoute(`/api/v1/p2p/invoice/pay`, p2p.Auth(p2p.PayInvoice), http.MethodPost)
+		s.AppendRoute(`/api/v1/p2p/invoice/create`, p2p.Auth(p2p.CreateReceiveInvoice), http.MethodPost)
+		s.AppendRoute(`/api/v1/p2p/invoice/{payment_hash:[0-9a-fA-F]{64}}`, p2p.Auth(p2p.ReceiveInvoiceStatus), http.MethodGet)
 		s.AppendRoute(`/api/v1/p2p/transfers/{id}`, p2p.Auth(p2p.Transfer), http.MethodGet)
 		s.AppendRoute(`/api/v1/p2p/collect/{id}`, p2p.Auth(p2p.MiniAppCollect), http.MethodGet)
+		if internal.Configuration.API.P2P.AppWallets {
+			// Wallets for accounts without Telegram (CeyPass sign-in).
+			s.AppendRoute(`/api/v1/wallet`, p2p.CreateWallet, http.MethodPost)
+			log.Warnf("App wallets are on: POST /api/v1/wallet creates wallets without Telegram")
+		}
 		log.Infof("P2P API endpoints registered at /api/v1/p2p/*")
 	}
 	// Start serving only after every middleware and route is added.
@@ -187,23 +200,27 @@ func startApiServer(bot *telegram.TipBot) {
 		log.Errorf("[admin] Admin API not started: %v", err)
 		return
 	}
-	adminService := admin.New(bot)
-	internalAdminServer := api.NewServer(adminHost)
-	internalAdminServer.Use(api.BearerTokenMiddleware(adminToken))
-	internalAdminServer.AppendRoute("/mutex", mutex.ServeHTTP)
-	internalAdminServer.AppendRoute("/mutex/unlock/{id}", mutex.UnlockHTTP)
-	internalAdminServer.AppendRoute("/admin/ban/{id}", adminService.BanUser)
-	internalAdminServer.AppendRoute("/admin/unban/{id}", adminService.UnbanUser)
-	internalAdminServer.AppendRoute("/admin/dalle/enable", adminService.EnableDalle)
-	internalAdminServer.AppendRoute("/admin/dalle/disable", adminService.DisableDalle)
+	internalAdminServer := newAdminServer(adminHost, adminToken, admin.New(bot))
 	if internal.Configuration.Bot.AdminPprof {
 		internalAdminServer.PathPrefix("/debug/pprof/", http.DefaultServeMux)
 		log.Warnf("[admin] pprof enabled at %s/debug/pprof/", adminHost)
 	}
 	internalAdminServer.ListenAndServe()
-	if adminToken == "" {
-		log.Warnf("[admin] Admin API on %s has no token; set bot.admin_api_token", adminHost)
-	}
+}
+
+// newAdminServer builds the admin API: every request needs the bearer token
+// (checked before routing), and anything that changes state is POST only, so
+// a plain GET (a link, an image tag, a fetched URL) can never trigger it.
+func newAdminServer(host, token string, adminService admin.Service) *api.Server {
+	s := api.NewServer(host)
+	s.Use(api.BearerTokenMiddleware(token))
+	s.AppendRoute("/mutex", mutex.ServeHTTP, http.MethodGet)
+	s.AppendRoute("/mutex/unlock/{id}", mutex.UnlockHTTP, http.MethodPost)
+	s.AppendRoute("/admin/ban/{id}", adminService.BanUser, http.MethodPost)
+	s.AppendRoute("/admin/unban/{id}", adminService.UnbanUser, http.MethodPost)
+	s.AppendRoute("/admin/dalle/enable", adminService.EnableDalle, http.MethodPost)
+	s.AppendRoute("/admin/dalle/disable", adminService.DisableDalle, http.MethodPost)
+	return s
 }
 
 func withRecovery(errorLogger *telegram.ErrorLogger) {

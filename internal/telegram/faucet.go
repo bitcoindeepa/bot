@@ -2,6 +2,7 @@ package telegram
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -311,6 +312,15 @@ func (bot *TipBot) acceptInlineFaucetHandler(ctx intercept.Context) (intercept.C
 		t.Memo = transactionMemo
 
 		success, err := t.Send()
+		if stderrors.Is(err, ErrSendUnresolved) {
+			// The owner's sats may have gone to this claimer: end the faucet
+			// as on a failure, but tell the owner it isn't known yet
+			log.Warnf("[faucet] outcome of %s not known yet: %v", t.Invoice.PaymentHash, err)
+			ctx.Context = context.WithValue(ctx, "callback_response", "⏳ This claim is taking longer than usual.")
+			bot.trySendMessage(from.Telegram, bot.unresolvedSendNotice(t))
+			bot.finishFaucet(ctx, c, inlineFaucet)
+			return ctx, nil
+		}
 		if !success {
 			// bot.trySendMessage(from.Telegram, Translate(ctx, "sendErrorMessage"))
 			errMsg := fmt.Sprintf("[faucet] Transaction failed: %s", err.Error())

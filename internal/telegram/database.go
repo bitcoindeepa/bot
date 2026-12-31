@@ -9,6 +9,8 @@ import (
 	"reflect"
 	"runtime/debug"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/LightningTipBot/LightningTipBot/internal/database"
@@ -38,8 +40,8 @@ type Databases struct {
 }
 
 type ReferralEntry struct {
-	ID           uint   `gorm:"primaryKey;autoIncrement"`
-	TelegramID   int64  `gorm:"index;uniqueIndex:idx_referral_user_code"`
+	ID           uint  `gorm:"primaryKey;autoIncrement"`
+	TelegramID   int64 `gorm:"index;uniqueIndex:idx_referral_user_code"`
 	Username     string
 	ReferralCode string `gorm:"uniqueIndex:idx_referral_user_code"`
 	CreatedAt    time.Time
@@ -137,6 +139,11 @@ func ColumnMigrationTasks(db *gorm.DB) error {
 		err = database.MigrateUUIDSha265Hash(db)
 	}
 
+	// account_id (2026-12): set for every Telegram wallet that has none yet
+	if err == nil {
+		err = migrateAccountIDs(db)
+	}
+
 	// todo -- add more database field migrations here in the future
 	return err
 }
@@ -155,6 +162,10 @@ func AutoMigration() *Databases {
 		panic(err)
 	}
 	err = orm.AutoMigrate(&lnbits.SavingsPot{})
+	if err != nil {
+		panic(err)
+	}
+	err = orm.AutoMigrate(&lnbits.StandingOrder{})
 	if err != nil {
 		panic(err)
 	}
@@ -200,11 +211,20 @@ func AutoMigration() *Databases {
 
 func GetUserByTelegramUsername(toUserStrWithoutAt string, bot TipBot) (*lnbits.User, error) {
 	toUserDb := &lnbits.User{}
+	// An empty username would match every wallet without one (app wallets,
+	// Telegram users who never set one): never look it up.
+	if strings.TrimSpace(toUserStrWithoutAt) == "" {
+		return nil, fmt.Errorf("[GetUserByTelegramUsername] empty username")
+	}
 	// return error if username is too long
 	if len(toUserStrWithoutAt) > 100 {
 		return nil, fmt.Errorf("[GetUserByTelegramUsername] Telegram username is too long: %s..", toUserStrWithoutAt[:100])
 	}
-	tx := bot.DB.Users.Where("telegram_username = ? COLLATE NOCASE", toUserStrWithoutAt).First(toUserDb)
+	tx, err := database.FirstByUsername(bot.DB.Users, toUserStrWithoutAt, toUserDb)
+	if err != nil {
+		log.Errorf("[GetUserByTelegramUsername] @%s: %v", toUserStrWithoutAt, err)
+		return nil, err
+	}
 	if tx.Error != nil || toUserDb.Wallet == nil {
 		err := tx.Error
 		if toUserDb.Wallet == nil {
@@ -282,20 +302,27 @@ func GetLnbitsUserWithSettings(u *tb.User, bot TipBot) (*lnbits.User, error) {
 func GetUser(u *tb.User, bot TipBot) (*lnbits.User, error) {
 	var user *lnbits.User
 	var err error
+	loaded := false
 	if user, err = getCachedUser(u, bot); err != nil {
 		user, err = GetLnbitsUser(u, bot)
 		if err != nil {
 			return user, err
 		}
+		loaded = true
 		updateCachedUser(user, bot)
 	}
 	if telegramUserChanged(u, user.Telegram) {
 		// update possibly changed user details in Database
 		user.Telegram = u
-		err = UpdateUserRecord(user, bot)
+		err = saveUser(user, bot, true)
 		if err != nil {
 			log.Warnln(fmt.Sprintf("[UpdateUserRecord] %s", err.Error()))
 		}
+	} else if loaded && u.Username != "" {
+		// Also clears duplicates from before usernames were taken over.
+		userRowMu.Lock()
+		takeUsername(user.Name, u.Username, bot)
+		userRowMu.Unlock()
 	}
 	return user, err
 }
@@ -336,7 +363,103 @@ func debugStack() {
 		}
 	}()
 }
+
+// userRowMu makes "read the row, then save it" one step, so a save can't undo a
+// ban or a username change that happens in between.
+var userRowMu sync.Mutex
+
+// takeUsername clears username from every wallet but name's. Telegram usernames
+// are unique, so once Telegram says who has it now, any other row is out of
+// date and money sent to the name must not reach it. Callers hold userRowMu.
+func takeUsername(name, username string, bot TipBot) {
+	var others []string
+	err := bot.DB.Users.Model(&lnbits.User{}).
+		Where("telegram_username = ? COLLATE NOCASE AND name <> ?", username, name).Pluck("name", &others).Error
+	if err != nil {
+		log.Errorf("[takeUsername] Could not look up @%s: %v", username, err)
+		return
+	}
+	if len(others) == 0 {
+		return
+	}
+	if err := bot.DB.Users.Model(&lnbits.User{}).Where("name IN ?", others).
+		UpdateColumn("telegram_username", "").Error; err != nil {
+		log.Errorf("[takeUsername] Could not clear @%s from %v: %v", username, others, err)
+		return
+	}
+	for _, o := range others {
+		dropCachedUser(o, bot)
+	}
+	log.Warnf("[takeUsername] @%s now belongs to %s; cleared it from %v", username, name, others)
+}
+
+// SetUserBanned bans or unbans a user. Banning also makes the stored admin key
+// unusable by prefixing it with "banned_" and the reason. Only these columns
+// are written.
+func SetUserBanned(user *lnbits.User, banned bool, reason string, bot TipBot) error {
+	if user == nil || user.Wallet == nil {
+		return fmt.Errorf("user has no wallet")
+	}
+	userRowMu.Lock()
+	defer userRowMu.Unlock()
+	row, found, err := loadUserRow(user.Name, bot)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return gorm.ErrRecordNotFound
+	}
+	// the key itself is the part after the last "_"
+	key := row.WalletAdminkey[strings.LastIndex(row.WalletAdminkey, "_")+1:]
+	if banned {
+		if reason != "" {
+			key = reason + "_" + key
+		}
+		key = "banned_" + key
+	}
+	err = bot.DB.Users.Model(&lnbits.User{}).Where("name = ?", user.Name).
+		UpdateColumns(map[string]interface{}{"banned": banned, "wallet_adminkey": key, "updated_at": time.Now()}).Error
+	if err != nil {
+		return err
+	}
+	user.Banned, user.Wallet.Adminkey = banned, key
+	dropCachedUser(user.Name, bot)
+	return nil
+}
+
+func dropCachedUser(name string, bot TipBot) {
+	if bot.Cache.GoCacheStore != nil {
+		bot.Cache.Delete(name)
+	}
+}
+
+// userRow is the part of a stored user that a save must not overwrite.
+type userRow struct {
+	Banned           bool
+	WalletAdminkey   string
+	TelegramUsername string
+}
+
+func loadUserRow(name string, bot TipBot) (row userRow, found bool, err error) {
+	var rows []userRow
+	err = bot.DB.Users.Model(&lnbits.User{}).
+		Select("banned, wallet_adminkey, telegram_username").Where("name = ?", name).Limit(1).Scan(&rows).Error
+	if err != nil || len(rows) == 0 {
+		return row, false, err
+	}
+	return rows[0], true, nil
+}
+
+// UpdateUserRecord saves user. It keeps the stored ban (only SetUserBanned
+// changes it) and the stored username (only GetUser changes it), because user
+// may have been loaded before either changed.
 func UpdateUserRecord(user *lnbits.User, bot TipBot) error {
+	return saveUser(user, bot, false)
+}
+
+// saveUser is UpdateUserRecord. liveTelegram says that user.Telegram just came
+// from Telegram, so its username is the current one.
+func saveUser(user *lnbits.User, bot TipBot, liveTelegram bool) error {
 	user.UpdatedAt = time.Now()
 
 	// There is a weird bug that makes the AnonID vanish. This is a workaround.
@@ -357,6 +480,34 @@ func UpdateUserRecord(user *lnbits.User, bot TipBot) error {
 		debugStack()
 		user.UUID = str.UUIDSha256(user)
 		log.Errorf("[UpdateUserRecord] UUID empty! Setting to: %s", user.UUID)
+	}
+
+	// A user saved from an object loaded before it had an account ID keeps
+	// the same ID the migration gives it.
+	setAccountID(user)
+
+	userRowMu.Lock()
+	defer userRowMu.Unlock()
+	row, found, err := loadUserRow(user.Name, bot)
+	if err != nil {
+		log.Errorf("[UpdateUserRecord] Could not read the stored user %s: %v", user.Name, err)
+		return err
+	}
+	if found {
+		if user.Wallet != nil && row.WalletAdminkey != "" &&
+			(row.Banned || strings.Contains(row.WalletAdminkey, "_") || Banned(user)) {
+			user.Wallet.Adminkey = row.WalletAdminkey
+		}
+		user.Banned = row.Banned
+	}
+	if user.Telegram != nil {
+		if found && !liveTelegram && user.Telegram.Username != row.TelegramUsername {
+			tg := *user.Telegram // may be shared with the update being handled
+			tg.Username = row.TelegramUsername
+			user.Telegram = &tg
+		} else if user.Telegram.Username != "" && (!found || liveTelegram) {
+			takeUsername(user.Name, user.Telegram.Username, bot)
+		}
 	}
 
 	tx := bot.DB.Users.Save(user)

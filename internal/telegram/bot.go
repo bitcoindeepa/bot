@@ -135,6 +135,11 @@ func (bot *TipBot) Start() {
 	// register telegram handlers
 	bot.registerTelegramHandlers()
 
+	// start standing order scheduler with a cancellable context so it stops cleanly on shutdown
+	schedulerCtx, cancelScheduler := context.WithCancel(context.Background())
+	defer cancelScheduler()
+	NewStandingOrderScheduler(bot).Start(schedulerCtx)
+
 	// download bot avatar once
 	bot.downloadMyProfilePicture()
 

@@ -33,6 +33,10 @@ var Configuration = struct {
 type DCAConfiguration struct {
 	WalletUsername string `yaml:"wallet_username"`
 	ApiUrl         string `yaml:"api_url"`
+	// CallbackSecret is sent as X-Callback-Secret on reset-retry-counts, so
+	// the DCA backend can refuse callers that are not the bot. Same value as
+	// the backend's BITCOINDEEPA_CALLBACK_SECRET.
+	CallbackSecret string `yaml:"callback_secret"`
 }
 
 type NostrConfiguration struct {
@@ -65,9 +69,8 @@ type BotConfiguration struct {
 	LNURLHostUrl   *url.URL            `yaml:"-"`
 	LNURLSendImage bool                `yaml:"lnurl_image"`
 	AdminAPIHost   string              `yaml:"admin_api_host"`
-	// AdminAPIToken, when set, is required as "Authorization: Bearer <token>"
-	// on every admin API request. It is mandatory if admin_api_host is not a
-	// loopback address.
+	// AdminAPIToken is required as "Authorization: Bearer <token>" on every
+	// admin API request. Without it the admin API does not start.
 	AdminAPIToken string `yaml:"admin_api_token"`
 	// AdminPprof exposes Go's /debug/pprof on the admin API. Off by default:
 	// profiles reveal memory contents, including keys.
@@ -89,14 +92,16 @@ type BotConfiguration struct {
 const DefaultAdminAPIHost = "127.0.0.1:6060"
 
 // AdminAPIAllowed decides whether the admin API may start with this address
-// and token. The admin API can ban users and dump process memory, so it only
-// runs unauthenticated on loopback.
+// and token. The admin API can ban users and dump process memory, so it needs
+// a strong token on every address: loopback alone is not enough, since
+// anything on the host that can make an HTTP request (a fetched URL, another
+// process) reaches it.
 func AdminAPIAllowed(host, token string) error {
-	if token != "" && WeakHMACSecret(token) {
-		return fmt.Errorf("bot.admin_api_token is a placeholder or shorter than 32 characters; generate one with: openssl rand -hex 32")
+	if token == "" {
+		return fmt.Errorf("bot.admin_api_token is not set; generate one with: openssl rand -hex 32")
 	}
-	if token == "" && !IsLoopbackAddress(host) {
-		return fmt.Errorf("bot.admin_api_host %q is not a loopback address; set bot.admin_api_token or bind to 127.0.0.1", host)
+	if WeakHMACSecret(token) {
+		return fmt.Errorf("bot.admin_api_token is a placeholder or shorter than 32 characters; generate one with: openssl rand -hex 32")
 	}
 	return nil
 }
@@ -190,6 +195,71 @@ type LnbitsConfiguration struct {
 	// lnbits and is required on every incoming webhook. Requests without it are
 	// dropped before they are parsed. Generate one with: openssl rand -hex 32
 	WebhookSecret string `yaml:"webhook_secret"`
+	// PaymentReconcile follows outgoing payments that are still pending, see
+	// PaymentReconcileConfiguration.
+	PaymentReconcile PaymentReconcileConfiguration `yaml:"payment_reconcile"`
+}
+
+// PaymentReconcileConfiguration controls the background job that follows
+// outgoing payments lnbits still reports as pending. lnbits debits a wallet
+// when it accepts a payment and gives the sats back only when it marks the
+// payment failed, which happens when the payment is looked up. The job looks
+// each open payment up on a timer, so a payment the node gave up on comes back
+// to the user within about one interval. It never credits a wallet itself.
+type PaymentReconcileConfiguration struct {
+	// Enabled turns the job on. Unset means on: it only reads from lnbits.
+	Enabled *bool `yaml:"enabled"`
+	// IntervalSeconds is how often open payments are checked. Default 90.
+	IntervalSeconds int `yaml:"interval_seconds"`
+	// PayTimeoutSeconds bounds how long the bot waits on lnbits' answer to a
+	// pay request. Giving up the wait does not cancel the payment: lnbits and
+	// the node still decide it, and the job keeps following it. Default 86400
+	// (24h, the previous fixed value), because several commands still report
+	// a pay request that errors as failed.
+	PayTimeoutSeconds int `yaml:"pay_timeout_seconds"`
+}
+
+const (
+	defaultReconcileInterval = 90
+	minReconcileInterval     = 15
+	defaultPayTimeoutSeconds = 24 * 60 * 60
+	minPayTimeoutSeconds     = 30
+)
+
+// setPaymentReconcileDefaults fills in unset values and clamps bad ones.
+func setPaymentReconcileDefaults(c *PaymentReconcileConfiguration) {
+	if c.Enabled == nil {
+		on := true
+		c.Enabled = &on
+	}
+	if c.IntervalSeconds == 0 {
+		c.IntervalSeconds = defaultReconcileInterval
+	} else if c.IntervalSeconds < minReconcileInterval {
+		log.Warnf("lnbits.payment_reconcile.interval_seconds %d is below %d; using %d", c.IntervalSeconds, minReconcileInterval, minReconcileInterval)
+		c.IntervalSeconds = minReconcileInterval
+	}
+	if c.PayTimeoutSeconds == 0 {
+		c.PayTimeoutSeconds = defaultPayTimeoutSeconds
+	} else if c.PayTimeoutSeconds < minPayTimeoutSeconds {
+		log.Warnf("lnbits.payment_reconcile.pay_timeout_seconds %d is below %d; using %d", c.PayTimeoutSeconds, minPayTimeoutSeconds, minPayTimeoutSeconds)
+		c.PayTimeoutSeconds = minPayTimeoutSeconds
+	}
+}
+
+// PaymentReconcileEnabled reports whether the pending payment job runs.
+func PaymentReconcileEnabled() bool {
+	e := Configuration.Lnbits.PaymentReconcile.Enabled
+	return e == nil || *e
+}
+
+// PaymentReconcileInterval is how often the pending payment job runs.
+func PaymentReconcileInterval() time.Duration {
+	return time.Duration(Configuration.Lnbits.PaymentReconcile.IntervalSeconds) * time.Second
+}
+
+// PayTimeout is how long the bot waits on lnbits' answer to a pay request.
+func PayTimeout() time.Duration {
+	return time.Duration(Configuration.Lnbits.PaymentReconcile.PayTimeoutSeconds) * time.Second
 }
 
 type APIConfiguration struct {
@@ -315,6 +385,7 @@ func init() {
 		panic(fmt.Errorf("bot.trusted_proxies: %w", err))
 	}
 	normalizeLnbitsConfiguration()
+	setPaymentReconcileDefaults(&Configuration.Lnbits.PaymentReconcile)
 	// An unreadable allowlist must stop the bot rather than leave the API open.
 	// Parsed before setAPISendDefaults, which logs it.
 	Configuration.API.AllowedNets, err = netutil.ParseNetworks(Configuration.API.AllowedNetworks)
@@ -644,6 +715,10 @@ type APIP2PConfiguration struct {
 	// OIDCClientID is the ID token audience: the bot ID the web app logs in
 	// with. Empty means this bot's ID (the number before ":" in its token).
 	OIDCClientID string `yaml:"oidc_client_id"`
+	// AppWallets turns on POST /api/v1/wallet, which creates a wallet for an
+	// account without Telegram. Keep it off in production until the bot checks
+	// the member's CeyPass sign-in itself.
+	AppWallets bool `yaml:"app_wallets"`
 }
 
 // DecodeKeyBase64 decodes standard or URL-safe base64, padded or not.
@@ -720,4 +795,10 @@ func setAPIP2PDefaults(c *APIP2PConfiguration) {
 		log.Infof("P2P API enabled: max %d sat per transfer, %d sat per day", c.MaxAmount, c.DailyLimit)
 		log.Infof("P2P API: the Telegram login is checked on /api/v1/init; other calls name the user with X-BDB-User")
 	}
+}
+
+// WebhookProcessedKey is the bunt key the lnbits webhook sets once it has
+// verified an incoming payment with lnbits and acted on it.
+func WebhookProcessedKey(paymentHash string) string {
+	return "webhook-processed:" + strings.ToLower(paymentHash)
 }

@@ -13,3 +13,6 @@ analytics_export.py
 analytics_requirements.txt
 ANALYTICS_API.md
 ANALYTICS_QUICKSTART.md
+
+# Stack dumps from debugStack() (UpdateUserRecord with an empty AnonID)
+trace_*.txt

@@ -2,6 +2,7 @@ package network
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"net/http"
@@ -10,7 +11,6 @@ import (
 	"time"
 
 	"github.com/LightningTipBot/LightningTipBot/internal"
-	log "github.com/sirupsen/logrus"
 	"golang.org/x/net/proxy"
 )
 
@@ -24,18 +24,37 @@ const (
 // checks if strings contains http(s)://*.onion
 var isOnion = regexp.MustCompile("^https?\\:\\/\\/[\\w\\-\\.]+\\.onion")
 
-// GetClientForScheme returns correct client for url scheme.
-// if tld is .onion, function will also return an onion client.
-func GetClientForScheme(url *url.URL) (*http.Client, error) {
-	if isOnion.FindString(url.String()) != "" {
-		return GetClient(ClientTypeTor)
+// GetClientForScheme returns the client for fetching a URL a user supplied
+// (LNURL, lightning address, callbacks): the Tor client for .onion, the
+// clearnet client otherwise. Either way it only reaches public addresses over
+// https (http for .onion), follows at most a few redirects that pass the same
+// checks, and reads at most MaxUserResponseBytes of a response.
+func GetClientForScheme(u *url.URL) (*http.Client, error) {
+	return GetUserURLClient(u, nil, false)
+}
+
+// GetUserURLClient is GetClientForScheme with a TLS config for the transport
+// (nil for the defaults) and, with viaTor, the Tor client for clearnet hosts
+// too. It fails when Tor is needed but tor_proxy is not configured.
+func GetUserURLClient(u *url.URL, tlsConf *tls.Config, viaTor bool) (*http.Client, error) {
+	if err := checkUserURL(u); err != nil {
+		return nil, err
 	}
-	switch url.Scheme {
-	case "onion":
-		return GetClient(ClientTypeTor)
-	default:
-		return GetClient(ClientTypeClearNet)
+	clientType := ClientType(ClientTypeClearNet)
+	if viaTor || isOnion.FindString(u.String()) != "" || u.Scheme == "onion" {
+		clientType = ClientTypeTor
 	}
+	client, err := GetClient(clientType)
+	if err != nil {
+		return nil, err
+	}
+	return guardClient(client, tlsConf, client.Transport != nil && clientType == ClientTypeClearNet), nil
+}
+
+// TorConfigured reports whether a Tor SOCKS proxy is set up.
+func TorConfigured() bool {
+	cfg := internal.Configuration.Bot.TorProxy
+	return cfg != nil && cfg.Host != ""
 }
 
 func GetClient(clientType ClientType) (*http.Client, error) {
@@ -51,15 +70,16 @@ func GetClient(clientType ClientType) (*http.Client, error) {
 	default:
 		return nil, fmt.Errorf("[GetClient] invalid clientType")
 	}
-	if cfg == nil {
+	if cfg == nil || cfg.Host == "" {
+		if clientType == ClientTypeTor {
+			// Never send what was meant for Tor over the clearnet.
+			return nil, fmt.Errorf("[GetClient] tor_proxy is not configured")
+		}
 		return &client, nil
 	}
-	if cfg.Host == "" {
-		return &client, nil
-	}
-	proxyURL, _ := url.Parse(cfg.Host)
+	// The SOCKS dialer below does the proxying; an HTTP proxy setting on top
+	// would send requests to the SOCKS port as if it were an HTTP proxy.
 	specialTransport := &http.Transport{}
-	specialTransport.Proxy = http.ProxyURL(proxyURL)
 	var auth *proxy.Auth
 	if cfg.Username != "" && cfg.Password != "" {
 		auth = &proxy.Auth{User: cfg.Username, Password: cfg.Password}
@@ -70,8 +90,8 @@ func GetClient(clientType ClientType) (*http.Client, error) {
 		KeepAlive: -1,
 	})
 	if err != nil {
-		log.Errorln(err)
-		return &client, nil
+		// Fail rather than silently going out without the proxy.
+		return nil, fmt.Errorf("[GetClient] %s proxy: %w", clientType, err)
 	}
 	specialTransport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		return d.Dial(network, addr)

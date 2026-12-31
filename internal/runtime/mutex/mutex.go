@@ -1,141 +1,174 @@
+// Package mutex serialises work on a named object (a user, a faucet, an
+// approval) across goroutines.
 package mutex
 
 import (
 	"context"
 	"fmt"
 	"net/http"
+	"sort"
 	"sync"
 
 	"github.com/gorilla/mux"
-
-	cmap "github.com/orcaman/concurrent-map"
 	log "github.com/sirupsen/logrus"
 )
 
-var mutexMap cmap.ConcurrentMap
-var mutexMapSync sync.Mutex
-
-func init() {
-	mutexMap = cmap.New()
-	mutexMapSync = sync.Mutex{}
-}
-func IsEmpty() bool {
-	return mutexMap.Count() == 0
+// entry is the lock for one key. Holding the lock means owning the one slot
+// in ch. refs counts goroutines that hold or wait for it; the entry leaves
+// the map only when that reaches zero, so everyone contending for a key
+// always uses the same entry.
+type entry struct {
+	ch   chan struct{}
+	refs int
 }
 
-func ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	w.Write([]byte(fmt.Sprintf("Current number of locks: %d\nLocks: %+v\nUse /mutex/unlock/{id} endpoint to mutex", len(mutexMap.Keys()), mutexMap.Keys())))
-}
+var (
+	mu      sync.Mutex
+	entries = map[string]*entry{}
+	// soft counts how often a request (uid) holds an object, so handlers
+	// that call each other within one request lock it only once.
+	soft = map[string]int{}
+)
 
-func UnlockHTTP(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	if m, ok := mutexMap.Get(vars["id"]); ok {
-		m.(*sync.Mutex).Unlock()
-		w.Write([]byte(fmt.Sprintf("Unlocked mutex %s.\nCurrent number of locks: %d\nLocks: %+v",
-			vars["id"], len(mutexMap.Keys()), mutexMap.Keys())))
-		return
-	}
-	w.Write([]byte(fmt.Sprintf("Mutex %s not found!", vars["id"])))
-}
-
-// checkSoftLock checks in mutexMap how often an existing mutex was already SoftLocked.
-// The counter is there to avoid multiple recursive locking of an object in the mutexMap.
-// This happens if multiple handlers call each other and try to lock/unlock multiple times
-// the same mutex.
-func checkSoftLock(s string) int {
-	if v, ok := mutexMap.Get(fmt.Sprintf("nLocks:%s", s)); ok {
-		return v.(int)
-	}
-	return 0
-}
-
-// LockWithContext locks a mutex only if it hasn't been locked before in a context.
-// LockWithContext should be used to lock objects like faucets etc.
-// The context carries a uid that is unique the each request (message, button press, etc.).
-// If the uid has a lock already *for a certain object*, it increments the
-// nLocks in the mutexMap. If not, it locks the object. This is supposed to lock only if nLock == 0.
-func LockWithContext(ctx context.Context, s string) {
-	uid := ctx.Value("uid").(string)
-	if len(uid) == 0 {
-		log.Error("[Mutex] LockWithContext: uid is empty!")
-	}
-	if len(s) == 0 {
-		log.Error("[Mutex] LockWithContext: s is empty!")
-	}
-	// sync mutex to sync checkSoftLock with the increment of nLocks
-	// same user can't lock the same object multiple times
-	Lock(fmt.Sprintf("mutex-sync:%s:%s", s, uid))
-	var nLocks = checkSoftLock(uid)
-	if nLocks == 0 {
-		Lock(s)
-	} else {
-		log.Tracef("[Mutex] Skip lock (nLocks: %d)", nLocks)
-	}
-	nLocks++
-	mutexMap.Set(fmt.Sprintf("nLocks:%s", uid), nLocks)
-	Unlock(fmt.Sprintf("mutex-sync:%s:%s", s, uid))
-}
-
-// UnlockWithContext unlock a mutex only if it has been locked once within a context.
-// If it has been locked more than once
-// it only decrements nLocks and skips the unlock of the mutex. This is supposed to unlock only for
-// nLocks == 1
-func UnlockWithContext(ctx context.Context, s string) {
-	uid := ctx.Value("uid").(string)
-	if len(uid) == 0 {
-		log.Error("[Mutex] UnlockWithContext: uid is empty!")
-		return
-	}
-	if len(s) == 0 {
-		log.Error("[Mutex] UnlockWithContext: s is empty!")
-		return
-	}
-	Lock(fmt.Sprintf("mutex-sync:%s:%s", s, uid))
-	var nLocks = checkSoftLock(uid)
-	nLocks--
-	mutexMap.Set(fmt.Sprintf("nLocks:%s", uid), nLocks)
-	if nLocks == 0 {
-		Unlock(s)
-		mutexMap.Remove(fmt.Sprintf("nLocks:%s", uid))
-	} else {
-		log.Tracef("[Mutex] Skip unlock (nLocks: %d)", nLocks)
-	}
-	Unlock(fmt.Sprintf("mutex-sync:%s:%s", s, uid))
-	//mutexMap.Remove(fmt.Sprintf("mutex-sync:%s:%s", s, uid))
-}
-
-// Lock locks a mutex in the mutexMap. If the mutex is already in the map, it locks the current call.
-// After it another call unlocks the mutex (and deletes it from the mutexMap) the mutex written again into the mutexMap.
-// If the mutex was not in the mutexMap before, a new mutext is created and locked and written into the mutexMap.
+// Lock blocks until it holds the lock for s.
 func Lock(s string) {
-	log.Tracef("[Mutex] Attempt Lock %s", s)
-	if m, ok := mutexMap.Get(s); ok {
-		m.(*sync.Mutex).Lock()
-		// write into mutex map
-		mutexMapSync.Lock()
-		mutexMap.Set(s, m)
-		mutexMapSync.Unlock()
-	} else {
-		m := &sync.Mutex{}
-		m.Lock()
-		// write into mutex map
-		mutexMapSync.Lock()
-		mutexMap.Set(s, m)
-		mutexMapSync.Unlock()
+	mu.Lock()
+	e := entries[s]
+	if e == nil {
+		e = &entry{ch: make(chan struct{}, 1)}
+		entries[s] = e
 	}
+	e.refs++
+	mu.Unlock()
+	e.ch <- struct{}{}
 	log.Tracef("[Mutex] Locked %s", s)
 }
 
-// Unlock unlocks a mutex in the mutexMap.
+// Unlock releases the lock for s. Releasing a lock that is not held is a bug
+// in the caller; it is logged and ignored instead of crashing the process.
 func Unlock(s string) {
-	mutexMapSync.Lock()
-	if m, ok := mutexMap.Get(s); ok {
-		mutexMap.Remove(s)
-		m.(*sync.Mutex).Unlock()
-		log.Tracef("[Mutex] Unlocked %s", s)
-	} else {
-		// this should never happen. Mutex should have been in the mutexMap.
-		log.Errorf("[Mutex] ⚠️⚠️⚠️ Unlock %s not in mutexMap. Skip.", s)
+	mu.Lock()
+	defer mu.Unlock()
+	e := entries[s]
+	if e == nil {
+		log.Errorf("[Mutex] ⚠️ Unlock %s: not locked. Skip.", s)
+		return
 	}
-	mutexMapSync.Unlock()
+	select {
+	case <-e.ch:
+	default:
+		log.Errorf("[Mutex] ⚠️ Unlock %s: not locked. Skip.", s)
+		return
+	}
+	e.refs--
+	if e.refs == 0 {
+		delete(entries, s)
+	}
+	log.Tracef("[Mutex] Unlocked %s", s)
+}
+
+func softKey(uid, s string) string { return uid + "\x00" + s }
+
+func requestID(ctx context.Context) string {
+	uid, _ := ctx.Value("uid").(string)
+	return uid
+}
+
+// LockWithContext locks s once per request. The context carries a uid unique
+// to each request (message, button press). If this request already holds s,
+// it only counts the nested lock; another request blocks until it is free.
+// Without a uid it is a plain Lock.
+func LockWithContext(ctx context.Context, s string) {
+	if s == "" {
+		log.Error("[Mutex] LockWithContext: s is empty!")
+	}
+	uid := requestID(ctx)
+	if uid == "" {
+		log.Error("[Mutex] LockWithContext: uid is empty!")
+		Lock(s)
+		return
+	}
+	k := softKey(uid, s)
+	mu.Lock()
+	n := soft[k]
+	soft[k] = n + 1
+	mu.Unlock()
+	if n == 0 {
+		Lock(s)
+	} else {
+		log.Tracef("[Mutex] Skip lock of %s (nLocks: %d)", s, n)
+	}
+}
+
+// UnlockWithContext undoes one LockWithContext of s by this request and
+// releases s when it was the outermost one.
+func UnlockWithContext(ctx context.Context, s string) {
+	if s == "" {
+		log.Error("[Mutex] UnlockWithContext: s is empty!")
+	}
+	uid := requestID(ctx)
+	if uid == "" {
+		log.Error("[Mutex] UnlockWithContext: uid is empty!")
+		Unlock(s)
+		return
+	}
+	k := softKey(uid, s)
+	mu.Lock()
+	n := soft[k]
+	switch {
+	case n <= 0:
+		mu.Unlock()
+		log.Errorf("[Mutex] ⚠️ UnlockWithContext %s: not locked by this request. Skip.", s)
+		return
+	case n == 1:
+		delete(soft, k)
+	default:
+		soft[k] = n - 1
+	}
+	mu.Unlock()
+	if n == 1 {
+		Unlock(s)
+	} else {
+		log.Tracef("[Mutex] Skip unlock of %s (nLocks: %d)", s, n-1)
+	}
+}
+
+// IsEmpty reports whether no lock is held or waited for.
+func IsEmpty() bool {
+	mu.Lock()
+	defer mu.Unlock()
+	return len(entries) == 0
+}
+
+func keys() []string {
+	mu.Lock()
+	defer mu.Unlock()
+	ks := make([]string, 0, len(entries))
+	for k := range entries {
+		ks = append(ks, k)
+	}
+	sort.Strings(ks)
+	return ks
+}
+
+// ServeHTTP lists the held locks (admin API).
+func ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	ks := keys()
+	fmt.Fprintf(w, "Current number of locks: %d\nLocks: %+v\nPOST /mutex/unlock/{id} to release one", len(ks), ks)
+}
+
+// UnlockHTTP force-releases a stuck lock (admin API). The holder's own
+// Unlock later finds it free and only logs.
+func UnlockHTTP(w http.ResponseWriter, r *http.Request) {
+	id := mux.Vars(r)["id"]
+	mu.Lock()
+	_, held := entries[id]
+	mu.Unlock()
+	if !held {
+		http.Error(w, fmt.Sprintf("Mutex %s not found", id), http.StatusNotFound)
+		return
+	}
+	Unlock(id)
+	ks := keys()
+	fmt.Fprintf(w, "Unlocked mutex %s.\nCurrent number of locks: %d\nLocks: %+v", id, len(ks), ks)
 }

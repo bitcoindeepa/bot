@@ -9,10 +9,10 @@ bot:
   lnurl_public_host_name: "https://mylnurl.com"
   lnurl_server: "http://127.0.0.1:5454" # or http://0.0.0.0:5454 depending on your configuration
   lnurl_image: true
-  # Admin API (ban/unban, DALL-E switch, mutexes). Keep it on loopback; it will
-  # refuse to start on any other address unless admin_api_token is set.
+  # Admin API (ban/unban, DALL-E switch, mutexes). Keep it on loopback.
   admin_api_host: 127.0.0.1:6060
-  # Optional on loopback, required elsewhere. Sent as "Authorization: Bearer <token>".
+  # Required: the admin API does not start without it, even on loopback.
+  # Sent as "Authorization: Bearer <token>". State-changing routes are POST only.
   # Generate with: openssl rand -hex 32
   admin_api_token: ""
   # Expose Go's /debug/pprof on the admin API. Profiles can contain keys; leave off.
@@ -46,6 +46,16 @@ lnbits:
   # right after a restart. Every webhook is also verified with lnbits either way.
   webhook_secret: ""
   lnbits_public_url: "link.mylnurl.com"
+  # Follows outgoing payments lnbits still reports as pending. Each check makes
+  # lnbits ask the node again, so a payment the node gave up on is marked failed
+  # by lnbits and its sats go back to the user. The bot never credits a wallet.
+  # All keys are optional; the values shown are the defaults.
+  payment_reconcile:
+    enabled: true
+    interval_seconds: 90
+    # How long to wait on lnbits' answer to a pay request. Giving up the wait
+    # does not cancel the payment; the reconcile job keeps following it.
+    pay_timeout_seconds: 86400
 database:
   db_path: "data/bot.db"
   buntdb_path: "data/bunt.db"
@@ -71,6 +81,9 @@ third_party:
 dca:
   wallet_username: ""  # when sats are received by this Telegram username, reset DCA retry counts
   api_url: "https://bitcoindeepa-dca-be-production.up.railway.app"
+  # Sent as X-Callback-Secret on reset-retry-counts. Set the same value as the
+  # DCA backend's BITCOINDEEPA_CALLBACK_SECRET. Generate with: openssl rand -hex 32
+  callback_secret: ""
 
 # API Configuration
 api:
@@ -99,6 +112,10 @@ api:
     # request the "openid profile" scopes.
     oidc_enabled: false
     # oidc_client_id: ""  # bot ID the web app logs in with; empty = this bot
+    # POST /api/v1/wallet: wallets for accounts without Telegram (the web app's
+    # CeyPass sign-in). Keep false in production until the bot checks the
+    # CeyPass sign-in itself.
+    app_wallets: false
   # Analytics API - data export endpoints, authenticated with Ed25519
   # signatures (see docs/send-api-ed25519.md). Each consumer keeps its
   # private key; only the public key goes here.

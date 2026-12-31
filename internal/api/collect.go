@@ -3,7 +3,6 @@ package api
 import (
 	"errors"
 	"net/http"
-	"strconv"
 	"time"
 
 	"github.com/LightningTipBot/LightningTipBot/internal/telegram"
@@ -32,8 +31,8 @@ type CollectResponse struct {
 func (p *P2PService) collectResponse(c *telegram.CollectRequest, withExternalID bool) CollectResponse {
 	resp := CollectResponse{
 		ID: c.ID, Status: c.Status, Amount: c.Amount, AmountLKR: thirdparty.FormatSatsWithLKR(c.Amount), Memo: c.Memo,
-		Payer:     RecipientResponse{TelegramID: c.PayerTelegramID, Username: c.PayerUsername},
-		Collector: RecipientResponse{TelegramID: c.ToTelegramID, Username: c.ToUsername, Name: c.ToName},
+		Payer:     recipient(c.PayerTelegramID, c.PayerAccount(), c.PayerUsername, ""),
+		Collector: recipient(c.ToTelegramID, c.ToAccountID, c.ToUsername, c.ToName),
 		ExpiresAt: c.ExpiresAt, CreatedAt: c.CreatedAt,
 	}
 	if withExternalID {
@@ -89,8 +88,8 @@ func (p *P2PService) Collect(w http.ResponseWriter, r *http.Request) {
 		p2pFail(w, http.StatusForbidden, "collector_not_allowed", "The collecting wallet has no bot user.")
 		return
 	}
-	payerID, _ := r.Context().Value(collectPayerKey{}).(int64)
-	payer, err := p.Bot.P2PResolve(strconv.FormatInt(payerID, 10))
+	payerRef, _ := r.Context().Value(collectPayerKey{}).(string)
+	payer, err := p.Bot.P2PResolve(payerRef)
 	if err != nil {
 		p2pWriteErr(w, err)
 		return
@@ -138,7 +137,7 @@ func (p *P2PService) MiniAppCollect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c, err := p.Bot.CollectGet(mux.Vars(r)["id"])
-	if err != nil || c.PayerTelegramID != payer.Telegram.ID {
+	if err != nil || c.PayerKey() != telegram.UserKey(payer) {
 		p2pFail(w, http.StatusNotFound, "not_found", "Request not found.")
 		return
 	}

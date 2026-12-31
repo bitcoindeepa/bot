@@ -1,11 +1,13 @@
 package admin
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 
 	"github.com/LightningTipBot/LightningTipBot/internal"
 	"github.com/LightningTipBot/LightningTipBot/internal/api"
+	"github.com/LightningTipBot/LightningTipBot/internal/lnbits"
 	"github.com/LightningTipBot/LightningTipBot/internal/netutil"
 	"github.com/LightningTipBot/LightningTipBot/internal/telegram"
 	"github.com/LightningTipBot/LightningTipBot/internal/thirdparty"
@@ -58,6 +60,12 @@ func (s Service) ApprovePendingTransaction(w http.ResponseWriter, r *http.Reques
 
 	// Execute the transaction
 	err = s.executePendingTransaction(pendingTx)
+	if errors.Is(err, telegram.ErrSendUnresolved) {
+		log.Warnf("[ADMIN] Transaction %s was started but its result is not known yet: %v", transactionID, err)
+		w.WriteHeader(http.StatusAccepted)
+		w.Write([]byte(fmt.Sprintf("Transaction %s approved; the payment was started but its result is not known yet. It will not be sent twice; check /api/v1/send/status.", transactionID)))
+		return
+	}
 	if err != nil {
 		log.Errorf("[ADMIN] Failed to execute approved transaction %s: %v", transactionID, err)
 		http.Error(w, fmt.Sprintf("Transaction approved but execution failed: %v", err), http.StatusInternalServerError)
@@ -128,12 +136,12 @@ func (s Service) ListPendingTransactions(w http.ResponseWriter, r *http.Request)
 // executePendingTransaction executes an approved pending transaction
 func (s Service) executePendingTransaction(pendingTx *api.PendingTransaction) error {
 	// Load the users again to ensure they still exist and have wallets
-	fromUser, err := telegram.GetUserByTelegramUsername(pendingTx.FromUsername, *s.bot)
+	fromUser, err := telegram.ApprovalSender(pendingTx.FromAccountID, pendingTx.FromUsername, *s.bot)
 	if err != nil {
 		return fmt.Errorf("sender user %s no longer exists or has no wallet: %v", pendingTx.FromUsername, err)
 	}
 
-	toUser, err := telegram.GetUserByTelegramUsername(pendingTx.ToUsername, *s.bot)
+	toUser, err := telegram.ApprovalRecipient(pendingTx.ToAccountID, pendingTx.ToUsername, *s.bot)
 	if err != nil {
 		return fmt.Errorf("recipient user %s no longer exists or has no wallet: %v", pendingTx.ToUsername, err)
 	}
@@ -150,7 +158,7 @@ func (s Service) executePendingTransaction(pendingTx *api.PendingTransaction) er
 
 	// Create transaction memo
 	fromUserStr := telegram.GetUserStr(fromUser.Telegram)
-	toUserStr := telegram.GetUserStr(toUser.Telegram)
+	toUserStr := telegram.UserLabel(toUser)
 	transactionMemo := fmt.Sprintf("💸 Admin-approved API Send from %s to %s. TX ID: %s", fromUserStr, toUserStr, pendingTx.ID)
 	if pendingTx.Memo != "" {
 		transactionMemo += fmt.Sprintf(" Memo: %s", pendingTx.Memo)
@@ -159,14 +167,29 @@ func (s Service) executePendingTransaction(pendingTx *api.PendingTransaction) er
 	// Create and execute transaction
 	t := telegram.NewTransaction(s.bot, fromUser, toUser, pendingTx.Amount, telegram.TransactionType("api_send_admin_approved"))
 	t.Memo = transactionMemo
+	// Record the hash before paying, so /api/v1/send/status can look the
+	// payment up even if the bot stops while paying or the answer is lost.
+	// If it can't be stored, nothing is paid.
+	t.OnInvoice = func(inv lnbits.Invoice) error {
+		pendingTx.PaymentHash = inv.PaymentHash
+		pendingTx.Status = api.StatusInFlight
+		return pendingTx.SaveToDB(s.bot)
+	}
 
 	success, err := t.Send()
+	if errors.Is(err, telegram.ErrSendUnresolved) {
+		// It may have gone through: stays in flight, and the status
+		// endpoint finds out the outcome.
+		return fmt.Errorf("transaction execution unresolved: %w", err)
+	}
 	if !success || err != nil {
+		// Nothing was sent.
+		pendingTx.Status = api.StatusFailed
+		if serr := pendingTx.SaveToDB(s.bot); serr != nil {
+			log.Warnf("[ADMIN] Failed to save failed transaction state: %v", serr)
+		}
 		return fmt.Errorf("transaction execution failed: %v", err)
 	}
-	// So /api/v1/send/status returns the transfer's hash (the same as its
-	// /usertransactions row) with executed
-	pendingTx.PaymentHash = t.Invoice.PaymentHash
 
 	// Mark as executed
 	err = pendingTx.Execute()
@@ -180,8 +203,13 @@ func (s Service) executePendingTransaction(pendingTx *api.PendingTransaction) er
 		log.Warnf("[ADMIN] Failed to save executed transaction state: %v", err)
 	}
 
-	// Send notifications
+	// Send notifications (a wallet made in the app has no chat to notify)
 	fromUserStrMd := telegram.GetUserStrMd(fromUser.Telegram)
+	if !telegram.HasTelegram(toUser) {
+		log.Infof("[ADMIN] ✅ Admin-approved API Send executed: %s -> %s (%d sat) [TX: %s]",
+			fromUserStr, toUserStr, pendingTx.Amount, pendingTx.ID)
+		return nil
+	}
 	_, err = s.bot.Telegram.Send(toUser.Telegram, fmt.Sprintf("💰 You received %s from %s via admin-approved API payment", thirdparty.FormatSatsWithLKR(pendingTx.Amount), fromUserStrMd))
 	if err != nil {
 		log.Warnf("[ADMIN] Could not send notification to recipient: %v", err)

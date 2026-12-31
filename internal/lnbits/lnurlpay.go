@@ -103,6 +103,13 @@ func FetchLNURLPayInvoice(endpoint string, amountMsat int64, comment string) (st
 	return values.PR, nil
 }
 
+// CheckLNURLPayInvoice verifies an invoice returned by an LNURL-pay callback
+// (LUD-06): it must be for exactly amountMsat, unexpired, and committed to the
+// endpoint's metadata.
+func CheckLNURLPayInvoice(pr string, amountMsat int64, metadata string) error {
+	return checkLNURLPayInvoice(pr, amountMsat, metadata)
+}
+
 // checkLNURLPayInvoice verifies an invoice returned by an LNURL-pay callback.
 func checkLNURLPayInvoice(pr string, amountMsat int64, metadata string) error {
 	inv, err := decodepay.Decodepay(pr)

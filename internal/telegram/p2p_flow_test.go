@@ -34,7 +34,7 @@ func TestP2PEndRunsOnce(t *testing.T) {
 	withP2PConfig(t)
 	bot := buntBot(t)
 	// unconf is a legacy no-confirmation allowance, still refunded for old records.
-	day, unconf := p2pDailyKey(111, time.Now()), "p2p-unconfirmed:111:legacy"
+	day, unconf := p2pDailyKey("111", time.Now()), "p2p-unconfirmed:111:legacy"
 	bot.Bunt.AddWithinLimit(day, 300000, 500000, time.Hour)
 	bot.Bunt.AddWithinLimit(unconf, 40000, 50000, time.Hour)
 
@@ -87,7 +87,7 @@ func TestP2PEndRunsOnce(t *testing.T) {
 func TestP2PEndCompletedKeepsLock(t *testing.T) {
 	withP2PConfig(t)
 	bot := buntBot(t)
-	day := p2pDailyKey(111, time.Now())
+	day := p2pDailyKey("111", time.Now())
 	bot.Bunt.AddWithinLimit(day, 30000, 500000, time.Hour)
 	tr := newTestTransfer(P2PKindInvoice, 30000)
 	tr.DailyCounted, tr.DailyKey = true, day
